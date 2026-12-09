@@ -6,9 +6,13 @@
  *   /api/...     JSON API (cookie sign-in)
  *   cron         every 5 min: two-way sync with the Google Sheet + Drive through Apps Script
  *
+ *   /auth/google      "Sign in with Google" (approved emails only; set on the Admin tab)
+ *
  * Secrets (Worker → Settings → Variables and Secrets):
- *   APPS_SCRIPT_URL   the Apps Script web app address (ends in /exec)
- *   APPS_SCRIPT_KEY   the Apps Script secret key (also the code that creates the owner account)
+ *   APPS_SCRIPT_URL       the Apps Script web app address (ends in /exec)
+ *   APPS_SCRIPT_KEY       the Apps Script secret key (also the code that creates the owner account)
+ *   GOOGLE_CLIENT_ID      Google Cloud → Google Auth Platform → Clients (Web application)
+ *   GOOGLE_CLIENT_SECRET  same client; redirect URI is <site>/auth/google/callback
  */
 import { Buffer } from 'node:buffer';
 
@@ -64,6 +68,11 @@ export default {
       if (p.startsWith('/api/')) {
         await ensureSchema(env);
         return await handleApi(req, env, ctx, url);
+      }
+      if (p === '/auth/google') return googleStart(req, env, url);
+      if (p === '/auth/google/callback') {
+        await ensureSchema(env);
+        return await googleCallback(req, env, url);
       }
       if (p === '/' || p === '/app') return asset(env, url, '/cf/app');
       if (p === '/listener') {
@@ -177,18 +186,12 @@ async function signup(env, b) {
   if (!/^[0-9a-f]{64}$/.test(String(b.pass || ''))) return errRes('Password problem. Reload the page and try again.');
   if (!name) return errRes('Enter your name.');
 
+  // Only the first (owner) account is made here; testers sign in with Google.
   const count = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first()).n;
-  let role;
-  if (count === 0) {
-    if (!env.APPS_SCRIPT_KEY) return errRes('Setup is not finished: add the APPS_SCRIPT_KEY secret in Cloudflare first.');
-    if (!safeEqual(String(b.invite || '').trim(), env.APPS_SCRIPT_KEY)) return errRes('For the first (owner) account, the invite code is your Apps Script secret key.');
-    role = 'owner';
-  } else {
-    const code = await getMeta(env, 'invite_code');
-    if (!code || !safeEqual(String(b.invite || '').trim(), code)) return errRes('That invite code is not valid.');
-    if (count >= MAX_TESTERS) return errRes('The tester list is full.');
-    role = 'tester';
-  }
+  if (count > 0) return errRes('New accounts use "Sign in with Google". Ask the owner to approve your Gmail address.');
+  if (!env.APPS_SCRIPT_KEY) return errRes('Setup is not finished: add the APPS_SCRIPT_KEY secret in Cloudflare first.');
+  if (!safeEqual(String(b.invite || '').trim(), env.APPS_SCRIPT_KEY)) return errRes('For the first (owner) account, the invite code is your Apps Script secret key.');
+  const role = 'owner';
   if (await env.DB.prepare('SELECT 1 FROM users WHERE email = ?').bind(email).first()) {
     return errRes('An account with this email already exists. Sign in instead.');
   }
@@ -206,6 +209,98 @@ async function login(env, b) {
   if (!u.active) return errRes('This account is turned off. Contact the Bark Meter owner.');
   await env.DB.prepare('UPDATE users SET last_login = ?, updated = ?, dirty = 1 WHERE email = ?').bind(nowIso(), Date.now(), email).run();
   return okRes({ email: u.email, name: u.name, role: u.role }, await newSessionCookie(env, email));
+}
+
+/* ================================================================ Google sign-in */
+
+const GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
+const G_COOKIE = 'bm_g';
+
+const googleRedirectUri = (url) => url.origin + '/auth/google/callback';
+const backWithError = (url, msg) => new Response(null, {
+  status: 302,
+  headers: { location: url.origin + '/#gerr=' + encodeURIComponent(msg), 'set-cookie': `${G_COOKIE}=; Path=/auth; Max-Age=0; HttpOnly; Secure; SameSite=Lax` }
+});
+
+async function getGoogleAllow(env) {
+  try { const a = JSON.parse(await getMeta(env, 'google_allow', '[]')); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+}
+
+function googleStart(req, env, url) {
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    return backWithError(url, 'Google sign-in is not set up yet (add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Cloudflare).');
+  }
+  const state = randomHex(16), nonce = randomHex(16);
+  const q = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID, redirect_uri: googleRedirectUri(url), response_type: 'code',
+    scope: 'openid email profile', state, nonce, prompt: 'select_account'
+  });
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: GOOGLE_AUTH + '?' + q.toString(),
+      'set-cookie': `${G_COOKIE}=${state}.${nonce}; Path=/auth; Max-Age=600; HttpOnly; Secure; SameSite=Lax`
+    }
+  });
+}
+
+function decodeJwtPayload(jwt) {
+  const seg = String(jwt || '').split('.')[1] || '';
+  const b64 = seg.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((seg.length + 3) % 4);
+  const bin = atob(b64);
+  return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+}
+
+async function googleCallback(req, env, url) {
+  if (url.searchParams.get('error')) return backWithError(url, 'Google sign-in was cancelled.');
+  const [state, nonce] = getCookie(req, G_COOKIE).split('.');
+  if (!state || !safeEqual(state, url.searchParams.get('state'))) {
+    return backWithError(url, 'Sign-in expired. Please try again.');
+  }
+  const code = url.searchParams.get('code');
+  if (!code) return backWithError(url, 'Google did not send a sign-in code. Please try again.');
+
+  // The ID token comes straight from Google over HTTPS, so its claims can be read without checking the signature.
+  const res = await fetch(GOOGLE_TOKEN, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      code, client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET,
+      redirect_uri: googleRedirectUri(url), grant_type: 'authorization_code'
+    })
+  });
+  const tok = await res.json().catch(() => ({}));
+  if (!res.ok || !tok.id_token) return backWithError(url, 'Google sign-in failed (' + (tok.error || 'HTTP ' + res.status) + ').');
+  let c;
+  try { c = decodeJwtPayload(tok.id_token); } catch (e) { return backWithError(url, 'Google sign-in failed (bad token).'); }
+  if (c.aud !== env.GOOGLE_CLIENT_ID || !['https://accounts.google.com', 'accounts.google.com'].includes(c.iss)
+      || !(c.exp * 1000 > Date.now()) || !safeEqual(c.nonce, nonce)) {
+    return backWithError(url, 'Google sign-in failed (token check).');
+  }
+  if (!c.email || c.email_verified !== true) return backWithError(url, 'Your Google email address is not verified.');
+
+  const email = normEmail(c.email);
+  let u = await env.DB.prepare('SELECT email, active FROM users WHERE email = ?').bind(email).first();
+  if (!u) {
+    const allow = await getGoogleAllow(env);
+    if (!allow.includes(email)) return backWithError(url, email + ' is not on the tester list yet. Ask the Bark Meter owner to add it.');
+    const count = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first()).n;
+    if (count === 0) return backWithError(url, 'Create the owner account first.');
+    if (count >= MAX_TESTERS) return backWithError(url, 'The tester list is full.');
+    const now = nowIso();
+    const name = String(c.name || c.given_name || email.split('@')[0]).trim().slice(0, 60);
+    await env.DB.prepare(
+      `INSERT INTO users (email, name, role, active, created, last_login, pass, updated, dirty) VALUES (?, ?, 'tester', 1, ?, ?, NULL, ?, 1)`
+    ).bind(email, name, now, now, Date.now()).run();
+  } else {
+    if (!u.active) return backWithError(url, 'This account is turned off. Contact the Bark Meter owner.');
+    await env.DB.prepare('UPDATE users SET last_login = ?, updated = ?, dirty = 1 WHERE email = ?').bind(nowIso(), Date.now(), email).run();
+  }
+  const h = new Headers(await newSessionCookie(env, email));
+  h.append('set-cookie', `${G_COOKIE}=; Path=/auth; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
+  h.set('location', url.origin + '/');
+  return new Response(null, { status: 302, headers: h });
 }
 
 /* ================================================================ API */
@@ -236,6 +331,12 @@ async function handleApi(req, env, ctx, url) {
   const isOwner = me.role === 'owner';
 
   if (p === '/api/me') return okRes(me);
+  if (p === '/api/password' && method === 'POST') {
+    // Signed-in users can set the password for email sign-in (the backup to Google).
+    if (!/^[0-9a-f]{64}$/.test(String(body.pass || ''))) return errRes('Password problem. Reload the page and try again.');
+    await env.DB.prepare('UPDATE users SET pass = ? WHERE email = ?').bind(await passHash(me.email, body.pass), me.email).run();
+    return okRes(true);
+  }
   if (p === '/api/episodes' && method === 'GET') {
     const who = isOwner && url.searchParams.get('user') ? normEmail(url.searchParams.get('user')) : me.email;
     const eps = (await env.DB.prepare('SELECT * FROM episodes WHERE user = ? ORDER BY start DESC LIMIT 100').bind(who).all()).results;
@@ -272,15 +373,17 @@ async function handleApi(req, env, ctx, url) {
     let sync = {};
     try { sync = JSON.parse(await getMeta(env, 'sync_status', '{}')); } catch (e) {}
     return okRes({
-      users, counts: c, sync, inviteCode: await getMeta(env, 'invite_code'),
-      secrets: { url: !!env.APPS_SCRIPT_URL, key: !!env.APPS_SCRIPT_KEY }
+      users, counts: c, sync, googleAllow: await getGoogleAllow(env),
+      secrets: { url: !!env.APPS_SCRIPT_URL, key: !!env.APPS_SCRIPT_KEY, google: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) }
     });
   }
-  if (p === '/api/admin/invite' && method === 'POST') {
-    const code = String(body.code || '').trim();
-    if (code.length < 6) return errRes('Use at least 6 characters.');
-    await setMeta(env, 'invite_code', code.slice(0, 60));
-    return okRes(true);
+  if (p === '/api/admin/google-allow' && method === 'POST') {
+    const list = [...new Set(String(body.emails || '').split(/[\s,;]+/).map(normEmail).filter(Boolean))];
+    const bad = list.filter((e) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) || e.length > 120);
+    if (bad.length) return errRes('Not a valid email: ' + bad.join(', '));
+    if (list.length > 200) return errRes('Too many emails (200 max).');
+    await setMeta(env, 'google_allow', JSON.stringify(list));
+    return okRes(list);
   }
   if (p === '/api/admin/user' && method === 'POST') {
     const email = normEmail(body.email);

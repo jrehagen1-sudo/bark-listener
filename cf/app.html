@@ -31,6 +31,7 @@
   .reply{border-left:3px solid var(--blue);padding-left:8px;margin-top:6px;font-size:14px}
   table{width:100%;border-collapse:collapse;font-size:14px} td{padding:6px 4px;border-top:1px solid var(--line);vertical-align:top}
   .hidden{display:none}
+  .gbtn{background:#fff;color:#1f1f1f;font-weight:600}
 </style>
 </head>
 <body>
@@ -39,17 +40,23 @@
 
 <!-- signed out -->
 <div id="authView" class="hidden">
-  <div class="tabs"><button id="tLogin" class="on">Sign in</button><button id="tSignup">Create account</button></div>
   <div class="card">
+    <a class="big gbtn" href="/auth/google">Sign in with Google</a>
+    <p class="sub" style="margin:10px 0 0">Testers: use the Gmail address you gave the Bark Meter owner.</p>
+    <div class="msg" id="gMsg"></div>
+  </div>
+  <div class="sub" style="margin-top:6px"><a href="#" id="pwToggle">Sign in with email and password instead</a></div>
+  <div class="card hidden" id="pwCard">
     <div id="signupOnly" class="hidden">
       <label>Your name</label><input id="aName" autocomplete="name">
-      <label>Invite code</label><input id="aInvite" autocomplete="off">
+      <label>Owner setup code</label><input id="aInvite" autocomplete="off">
     </div>
     <label>Email</label><input id="aEmail" type="email" autocomplete="email">
-    <label>Password <span id="pwHint" class="hidden">(at least 8 characters)</span></label>
+    <label>Password</label>
     <input id="aPass" type="password" autocomplete="current-password">
     <div style="margin-top:14px"><button class="go" id="aBtn">Sign in</button></div>
     <div class="msg" id="aMsg"></div>
+    <div class="sub" style="margin-top:8px"><a href="#" id="tSignup">First-time owner setup</a></div>
   </div>
 </div>
 
@@ -90,9 +97,12 @@
   <div id="p-admin" class="card hidden">
     <h2>Owner tools</h2>
     <div id="secretWarn" class="msg"></div>
-    <label>Invite code for testers</label>
-    <div class="row" style="flex-wrap:nowrap"><input id="invCode" placeholder="e.g. barkdemo2026"><button class="ghost" id="invBtn">Save</button></div>
-    <div class="sub" style="margin-top:4px">Testers need this code to create an account.</div>
+    <label>Approved Google emails (one per line)</label>
+    <textarea id="gAllow" placeholder="tester@gmail.com"></textarea>
+    <div class="row" style="margin-top:6px"><span class="sub">Only these addresses can create an account with "Sign in with Google".</span><button class="ghost" id="gAllowBtn">Save list</button></div>
+
+    <label style="margin-top:16px">Backup password (for email sign-in)</label>
+    <div class="row" style="flex-wrap:nowrap"><input id="newPass" type="password" autocomplete="new-password" placeholder="At least 8 characters"><button class="ghost" id="newPassBtn">Set</button></div>
 
     <h2 style="margin-top:18px">Sync with Google Sheets</h2>
     <div id="syncInfo" class="sub"></div>
@@ -139,16 +149,16 @@
   /* ---------------- sign in / create account */
   function setMode(m) {
     mode = m;
-    $('tLogin').className = m === 'login' ? 'on' : '';
-    $('tSignup').className = m === 'signup' ? 'on' : '';
     $('signupOnly').classList.toggle('hidden', m !== 'signup');
-    $('pwHint').classList.toggle('hidden', m !== 'signup');
     $('aPass').autocomplete = m === 'signup' ? 'new-password' : 'current-password';
-    $('aBtn').textContent = m === 'signup' ? 'Create account' : 'Sign in';
+    $('aBtn').textContent = m === 'signup' ? 'Create owner account' : 'Sign in';
     $('aMsg').textContent = '';
   }
-  $('tLogin').onclick = () => setMode('login');
-  $('tSignup').onclick = () => setMode('signup');
+  $('pwToggle').onclick = (e) => { e.preventDefault(); $('pwCard').classList.toggle('hidden'); };
+  $('tSignup').onclick = (e) => { e.preventDefault(); setMode(mode === 'signup' ? 'login' : 'signup'); };
+  // Errors from the Google sign-in come back in the address (#gerr=...).
+  const gerr = new URLSearchParams(location.hash.slice(1)).get('gerr');
+  if (gerr) { $('gMsg').textContent = gerr; history.replaceState(null, '', location.pathname); }
   $('aBtn').onclick = async () => {
     const email = $('aEmail').value.trim().toLowerCase(), pw = $('aPass').value;
     if (!email || !pw) { $('aMsg').textContent = 'Enter your email and password.'; return; }
@@ -255,11 +265,12 @@
   async function loadAdmin() {
     try {
       const d = await api('/api/admin');
-      $('invCode').value = d.inviteCode || '';
+      if (document.activeElement !== $('gAllow')) $('gAllow').value = (d.googleAllow || []).join('\n');
       const miss = [];
       if (!d.secrets.url) miss.push('APPS_SCRIPT_URL');
       if (!d.secrets.key) miss.push('APPS_SCRIPT_KEY');
-      $('secretWarn').textContent = miss.length ? 'Sync is off until you add these secrets in Cloudflare: ' + miss.join(', ') : '';
+      $('secretWarn').textContent = (miss.length ? 'Sync is off until you add these secrets in Cloudflare: ' + miss.join(', ') + '. ' : '')
+        + (d.secrets.google ? '' : 'Google sign-in is off until you add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Cloudflare.');
       const s = d.sync || {};
       $('syncInfo').replaceChildren(
         el('div', {}, s.at ? 'Last sync: ' + fmtDT(s.at) + (s.ok ? ' ✓' : ' — problem') : 'Not synced yet (runs every 5 minutes).'),
@@ -281,9 +292,23 @@
       $('viewAs').classList.toggle('hidden', d.users.length < 2);
     } catch (e) { $('secretWarn').textContent = e.message; }
   }
-  $('invBtn').onclick = async () => {
-    try { await api('/api/admin/invite', { code: $('invCode').value }); $('secretWarn').textContent = ''; alert('Invite code saved.'); }
-    catch (e) { alert(e.message); }
+  $('gAllowBtn').onclick = async () => {
+    try {
+      const list = await api('/api/admin/google-allow', { emails: $('gAllow').value });
+      $('gAllow').value = list.join('\n');
+      alert('Saved. ' + list.length + ' approved email' + (list.length === 1 ? '' : 's') + '.');
+    } catch (e) { alert(e.message); }
+  };
+  $('newPassBtn').onclick = async () => {
+    const pw = $('newPass').value;
+    if (pw.length < 8) { alert('Use at least 8 characters.'); return; }
+    $('newPassBtn').disabled = true;
+    try {
+      await api('/api/password', { pass: await derive(me.email, pw) });
+      $('newPass').value = '';
+      alert('Backup password set for ' + me.email + '.');
+    } catch (e) { alert(e.message); }
+    $('newPassBtn').disabled = false;
   };
   $('syncBtn').onclick = async () => {
     $('syncBtn').disabled = true; $('syncBtn').textContent = 'Syncing…';
