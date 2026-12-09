@@ -72,6 +72,19 @@
     <a class="big ghost" href="/dashboard" style="margin-top:12px">Open dashboard</a>
     <p class="sub" style="margin:8px 0 0" id="dashNote">Charts, ordinance check, incidents, timeline and the PDF report.</p>
   </div>
+  <div class="card">
+    <h2>Android listener app</h2>
+    <p class="sub" style="margin-top:0">Best for a phone that stays by the window: keeps listening with the screen off and restarts itself.</p>
+    <div class="row" style="justify-content:flex-start">
+      <a class="ghost" href="/android.apk" style="padding:10px 14px;border-radius:10px;text-decoration:none">Download app</a>
+      <button class="ghost" id="codeBtn">Get link code</button>
+    </div>
+    <div id="codeBox" class="hidden" style="margin-top:10px">
+      <div style="font:700 28px/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px" id="codeTxt"></div>
+      <div class="sub" id="codeSub"></div>
+    </div>
+  </div>
+
   <div class="tabs" id="tabs">
     <button data-p="log" class="on">My log</button>
     <button data-p="fb">Feedback</button>
@@ -318,6 +331,18 @@
     try { await api('/api/admin/sync', {}); } catch (e) { alert(e.message); }
     $('syncBtn').disabled = false; $('syncBtn').textContent = 'Sync now';
     loadAdmin();
+  };
+
+  $('codeBtn').onclick = async () => {
+    $('codeBtn').disabled = true;
+    try {
+      const r = await api('/api/device/code', {});
+      $('codeTxt').textContent = r.code;
+      $('codeSub').textContent = 'Type this into the Bark Meter app on the Android phone. Works once, until ' +
+        new Date(r.expires).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.';
+      $('codeBox').classList.remove('hidden');
+    } catch (e) { alert(e.message); }
+    $('codeBtn').disabled = false;
   };
 
   /* ---------------- start */

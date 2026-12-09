@@ -20,7 +20,9 @@ const TZ = 'America/Los_Angeles';
 const SESSION_DAYS = 365;
 const MAX_TESTERS = 60;
 const CLIP_SYNC_START = Date.parse('2026-11-01T00:00:00Z');
-const CLIPS_PER_RUN = 2;          // each direction, keeps each sync run small
+// Built by .github/workflows/android.yml and attached to the "android" release.
+const ANDROID_APK_URL = 'https://github.com/jrehagen1-sudo/bark-listener/releases/download/android/BarkMeter.apk';
+const CLIPS_PER_RUN = 2;         // each direction, keeps each sync run small
 const ROWS_PER_PUSH = 200;
 
 const DEFAULT_SETTINGS = {
@@ -81,6 +83,7 @@ export default {
         return asset(env, url, '/cf/dashboard');
       }
       if (p === '/report.js') return reportScript(env, url);
+      if (p === '/android.apk') return Response.redirect(ANDROID_APK_URL, 302);
       if (p === '/listener') {
         await ensureSchema(env);
         const me = await currentUser(req, env);
@@ -225,6 +228,41 @@ async function login(env, b) {
   return okRes({ email: u.email, name: u.name, role: u.role }, await newSessionCookie(env, email));
 }
 
+/* ================================================================ Android app linking
+ * A signed-in user gets a one-time code (valid 15 min) and types it into the Android app,
+ * which trades it for its own long-lived sign-in token (sent as the bm_s cookie). */
+
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I
+const DEVICE_DAYS = 3650;
+
+async function newDeviceCode(env, me) {
+  const a = new Uint8Array(8);
+  crypto.getRandomValues(a);
+  const raw = [...a].map((b) => CODE_CHARS[b % CODE_CHARS.length]).join('');
+  const exp = Date.now() + 15 * 60000;
+  await env.DB.batch([
+    setMetaStmt(env, 'devcode:' + raw, JSON.stringify({ email: me.email, exp })),
+    env.DB.prepare(`DELETE FROM meta WHERE k LIKE 'devcode:%' AND CAST(json_extract(v, '$.exp') AS INTEGER) < ?`).bind(Date.now())
+  ]);
+  return { code: raw.slice(0, 4) + '-' + raw.slice(4), expires: exp };
+}
+
+async function claimDevice(env, b) {
+  const raw = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (raw.length !== 8) return errRes('Enter the 8-character code from the Bark Meter website.');
+  const k = 'devcode:' + raw;
+  let rec = null;
+  try { rec = JSON.parse(await getMeta(env, k, 'null')); } catch (e) {}
+  if (!rec || !(rec.exp > Date.now())) return errRes('That code is wrong or has expired. Get a new one on the website.');
+  await env.DB.prepare('DELETE FROM meta WHERE k = ?').bind(k).run();
+  const u = await env.DB.prepare('SELECT email, name, role, active FROM users WHERE email = ?').bind(rec.email).first();
+  if (!u || !u.active) return errRes('This account is turned off. Contact the Bark Meter owner.');
+  const tok = randomHex(32);
+  await env.DB.prepare('INSERT INTO auth_sessions (token_hash, email, expires) VALUES (?, ?, ?)')
+    .bind(await sha256hex(tok), u.email, Date.now() + DEVICE_DAYS * 86400000).run();
+  return okRes({ token: tok, email: u.email, name: u.name, role: u.role });
+}
+
 /* ================================================================ Google sign-in */
 
 const GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -335,6 +373,7 @@ async function handleApi(req, env, ctx, url) {
     return okRes(true, { 'set-cookie': 'bm_s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax' });
   }
   if (p === '/api/rpc' && method === 'GET') return Response.redirect(url.origin + '/', 302); // listener's dashboard link
+  if (p === '/api/device/claim' && method === 'POST') return claimDevice(env, body);
 
   const me = await currentUser(req, env);
   if (p === '/api/rpc' && method === 'POST') {
@@ -345,6 +384,7 @@ async function handleApi(req, env, ctx, url) {
   const isOwner = me.role === 'owner';
 
   if (p === '/api/me') return okRes(me);
+  if (p === '/api/device/code' && method === 'POST') return okRes(await newDeviceCode(env, me));
   if (p === '/api/password' && method === 'POST') {
     // Signed-in users can set the password for email sign-in (the backup to Google).
     if (!/^[0-9a-f]{64}$/.test(String(body.pass || ''))) return errRes('Password problem. Reload the page and try again.');

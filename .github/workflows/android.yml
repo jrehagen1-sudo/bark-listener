@@ -1,0 +1,81 @@
+# Builds the Android listener app and attaches it to the "android" release, so
+# https://app.barkmeter.com/android.apk always downloads the newest build.
+#
+# Signing: add two repository secrets (Settings → Secrets and variables → Actions)
+#   ANDROID_KEYSTORE_B64       base64 of a release keystore (alias "barkmeter")
+#   ANDROID_KEYSTORE_PASSWORD  its password (same for the store and the key)
+# Without them each build uses a throwaway debug key, and Android won't install an
+# update over a build signed with a different key (uninstall first).
+name: Android app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Download the bark detector model (YAMNet, same as the web Listener)
+        run: |
+          mkdir -p android/app/src/main/assets
+          curl -fsSL --retry 3 -o android/app/src/main/assets/yamnet.tflite \
+            https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite \
+          || curl -fsSL --retry 3 -o android/app/src/main/assets/yamnet.tflite \
+            'https://tfhub.dev/google/lite-model/yamnet/classification/tflite/1?lite-format=tflite'
+          ls -l android/app/src/main/assets/yamnet.tflite
+
+      - name: Signing key
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            printf '%s' "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret: signing with a throwaway debug key."
+          fi
+
+      - name: Test and build
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: gradle --no-daemon --stacktrace testReleaseUnitTest assembleRelease
+
+      - name: Publish to the "android" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk BarkMeter.apk
+          ls -l BarkMeter.apk
+          if ! gh release view android >/dev/null 2>&1; then
+            gh release create android --title "Bark Meter Android app" --notes "Newest build of the Android listener app." --latest=false
+          fi
+          gh release upload android BarkMeter.apk --clobber
+          gh release edit android --notes "Version 1.0.${{ github.run_number }}, built from ${GITHUB_SHA::7}. Download: https://app.barkmeter.com/android.apk"
+
+      - name: Remove the key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
