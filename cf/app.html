@@ -69,6 +69,8 @@
   <div class="card">
     <a class="big go" id="listenLink" href="/listener">Open the Listener</a>
     <p class="sub" style="margin:10px 0 0">Use this on the phone you leave by the window. Allow the microphone, then tap Start monitoring.</p>
+    <a class="big ghost" href="/dashboard" style="margin-top:12px">Open dashboard</a>
+    <p class="sub" style="margin:8px 0 0" id="dashNote">Charts, ordinance check, incidents, timeline and the PDF report.</p>
   </div>
   <div class="tabs" id="tabs">
     <button data-p="log" class="on">My log</button>
@@ -184,6 +186,7 @@
     $('who').textContent = 'Signed in as ' + (me.name || me.email) + (me.role === 'owner' ? ' (owner)' : '');
     $('listenLink').href = '/listener#api=' + encodeURIComponent(location.origin + '/api/rpc') + '&key=session';
     $('adminTab').classList.toggle('hidden', me.role !== 'owner');
+    if (me.role === 'owner') $('dashNote').textContent = 'Charts, ordinance check, incidents, timeline and the PDF report. Pick any client at the top.';
     $('fbListTitle').textContent = me.role === 'owner' ? 'All feedback' : 'Your feedback';
     show('log');
   }

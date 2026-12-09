@@ -1,4 +1,5 @@
-# Cloudflare serves only the Listener (index.html) and the app page (cf/app.html).
+# Cloudflare serves only the Listener (index.html), the app pages (cf/) and the report
+# code shared with the Apps Script dashboard (apps-script/Report.html, served as /report.js).
 .git
 .github
 .gitignore
@@ -8,7 +9,8 @@
 node_modules
 package.json
 package-lock.json
-apps-script
+apps-script/*
+!apps-script/Report.html
 src
 test
 README.md

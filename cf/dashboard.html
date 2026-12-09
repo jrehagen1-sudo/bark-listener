@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bark Meter · Dashboard</title>
+<meta charset="utf-8">
+<style>
+  :root{--bg:#f5f6f8;--panel:#fff;--line:#e2e5ea;--ink:#1f2a37;--muted:#6b7480;--accent:#b42318;--accent2:#e8a8a0;--ok:#1a7f37;--shade:#eef0f4}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  header{background:var(--ink);color:#fff;padding:18px 16px}
+  header .in{max-width:1080px;margin:auto;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+  header h1{margin:0;font-size:19px}
+  header a{color:#cfd8e3;font-size:14px;margin-left:14px;text-decoration:none}
+  header a:hover{color:#fff}
+  main{max-width:1080px;margin:auto;padding:16px}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
+  select,input,button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;color:var(--ink)}
+  button{cursor:pointer;font-weight:600}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .status{font-size:13px;color:var(--muted);margin-left:auto;display:flex;align-items:center;gap:6px}
+  .dot{width:9px;height:9px;border-radius:50%;background:#aaa}
+  .dot.on{background:var(--ok)}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .kpi b{display:block;font-size:24px;color:var(--accent);line-height:1.2}
+  .kpi span{font-size:13px;color:var(--muted)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media (max-width:760px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px;min-width:0}
+  .card h2{font-size:15px;margin:0 0 10px}
+  .findings{margin:0;padding-left:18px}
+  .findings li{margin:4px 0}
+  svg text{font:10px system-ui,sans-serif;fill:var(--muted)}
+  .legend{font-size:12px;color:var(--muted);display:flex;gap:14px;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+  .tablewrap{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:14px}
+  th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);white-space:nowrap}
+  th{font-size:12px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+  .pill{font-size:11px;padding:2px 8px;border-radius:99px;background:#eceff3}
+  .pill.sus{background:#fde8e6;color:var(--accent);font-weight:600}
+  a{color:#0b62c4}
+  .form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+  .form label{font-size:13px;color:var(--muted);display:block}
+  .form input{width:100%;margin-top:4px}
+  .muted{color:var(--muted);font-size:13px}
+  .empty{padding:30px;text-align:center;color:var(--muted)}
+  .rule{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line)}
+  .rule:first-of-type{border-top:0;padding-top:0}
+  .rule b{display:block}
+  .badge{font-size:12px;font-weight:700;padding:4px 10px;border-radius:99px;white-space:nowrap;background:#e7f4ea;color:var(--ok)}
+  .badge.over{background:#fde8e6;color:var(--accent)}
+  .wins{margin:6px 0 0;padding-left:18px;font-size:14px}
+  .form h3{grid-column:1/-1;margin:8px 0 0;font-size:14px}
+  #msg{font-size:13px;color:var(--ok);margin-left:8px}
+  .tlhead{display:flex;align-items:center;gap:8px}
+  .tlnav{margin-left:auto;display:flex;gap:6px}
+  .tlnav button,#tlBack{padding:6px 12px}
+  .tlnav button:disabled{opacity:.35;cursor:default}
+  .tlsvg text{font-size:13px}
+  .tlhit{cursor:pointer}
+  .tlhit:hover{fill:#1f2a37;fill-opacity:.06}
+</style>
+</head>
+<body>
+<header><div class="in">
+  <h1>Bark Meter <span id="whoTitle" style="font-weight:400;font-size:15px;color:#cfd8e3"></span></h1>
+  <nav>
+    <a href="/">← App</a>
+    <a href="#" id="listenerLink">Listener</a>
+  </nav>
+</div></header>
+
+<main>
+  <div class="bar" id="clientBar" style="display:none">
+    <label class="muted" for="client">Client</label>
+    <select id="client" style="min-width:240px"></select>
+  </div>
+  <div class="bar">
+    <select id="range">
+      <option value="7">Last 7 days</option>
+      <option value="14" selected>Last 14 days</option>
+      <option value="30">Last 30 days</option>
+      <option value="90">Last 90 days</option>
+      <option value="all">All data</option>
+      <option value="custom">Custom…</option>
+    </select>
+    <span id="customBox" style="display:none">
+      <input type="date" id="from"> to <input type="date" id="to">
+    </span>
+    <button id="refresh">Refresh</button>
+    <button id="pdfBtn" class="primary">Download PDF report</button>
+    <span class="status"><span class="dot" id="liveDot"></span><span id="liveTxt">Checking listener…</span></span>
+  </div>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="card" id="ordCard">
+    <h2>Ordinance check</h2>
+    <div id="ord" class="muted">Loading…</div>
+  </div>
+
+  <div class="card">
+    <h2>Key findings</h2>
+    <ul class="findings" id="findings"><li class="muted">Loading…</li></ul>
+  </div>
+
+  <div class="card">
+    <h2>Barking sessions</h2>
+    <p class="muted" style="margin-top:-4px" id="bsNote"></p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Session</th><th>Date</th><th>Start</th><th>End</th><th>Bursts</th><th>Barking time</th><th>Audio clips</th></tr></thead>
+      <tbody id="bsRows"></tbody>
+    </table></div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><h2>Barking by day (minutes)</h2><div id="dayChart"></div>
+      <div class="legend"><span><i style="background:var(--accent)"></i>Sustained</span><span><i style="background:var(--accent2)"></i>Shorter clusters</span></div></div>
+    <div class="card"><h2>Time of day (sustained minutes)</h2><div id="hourChart"></div>
+      <div class="legend"><span><i style="background:var(--ink)"></i>Minutes of barking</span><span><i style="background:var(--shade);border:1px solid var(--line)"></i>Quiet hours</span></div></div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <h2 style="margin:0">Incidents</h2>
+      <label class="muted"><input type="checkbox" id="susOnly" checked> Sustained only</label>
+    </div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Session</th><th>Date</th><th>Start</th><th>End</th><th>Duration</th><th>Density</th><th>Peak level</th><th>Type</th><th>Audio</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </div>
+
+  <div class="card" id="tlCard">
+    <div class="tlhead">
+      <button id="tlBack" style="display:none">‹ Back</button>
+      <h2 id="tlTitle" style="margin:0">Barking timeline</h2>
+      <span class="tlnav" id="tlNav"><button id="tlPrev" aria-label="Previous month">‹</button><button id="tlNext" aria-label="Next month">›</button></span>
+    </div>
+    <p class="muted" id="tlSub" style="margin:4px 0 6px"></p>
+    <div id="tlChart"></div>
+    <div class="legend"><span>Line breaks when barking stops · a dot is a short bark</span><span><i style="background:var(--shade);border:1px solid var(--line)"></i>Quiet hours</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Report details</h2>
+    <p class="muted" style="margin-top:0">These appear on the first page of the PDF.</p>
+    <div class="form">
+      <label>Prepared by<input id="preparedBy" placeholder="Your full name"></label>
+      <label>Monitoring location<input id="monitoringLocation" placeholder="Your address / which window"></label>
+      <label>Source of barking<input id="subjectProperty" placeholder="Neighbor's address"></label>
+      <label>Reference<input id="caseReference" placeholder="Animal control or case number"></label>
+      <h3>Ordinance rules</h3>
+      <label>Ordinance name<input id="ordinanceName"></label>
+      <label>Incessant: continuous minutes<input id="incessantMinutes" type="number" min="1"></label>
+      <label>Intermittent: total minutes<input id="intermittentMinutes" type="number" min="1"></label>
+      <label>Within this many hours<input id="windowHours" type="number" min="1"></label>
+      <h3>Listener</h3>
+      <label>Keep audio for episodes at least (minutes)<input id="audioMinMinutes" type="number" min="0" step="0.5"></label>
+      <label>Group bursts into one session when less than (minutes) apart<input id="sessionGapMinutes" type="number" min="1" step="5"></label>
+      <label>Also keep shorter bursts if barking returns within (minutes, 0 = off)<input id="shortBurstWindowMinutes" type="number" min="0" step="5"></label>
+      <label>Quiet hours start (0–23)<input id="quietStart" type="number" min="0" max="23"></label>
+      <label>Quiet hours end (0–23)<input id="quietEnd" type="number" min="0" max="23"></label>
+    </div>
+    <div style="margin-top:12px"><button id="saveDetails">Save details</button><span id="msg"></span></div>
+  </div>
+
+</main>
+
+<script src="/report.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@4.2.1/dist/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@5.0.9/dist/jspdf.plugin.autotable.min.js"></script>
+<script>
+(function () {
+  'use strict';
+  const R = window.BarkReport;
+  const $ = (id) => document.getElementById(id);
+  async function api(path, body) {
+    const res = await fetch(path, body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body)
+    });
+    if (res.status === 401) { location.href = '/'; throw new Error('Signed out'); }
+    let j;
+    try { j = await res.json(); } catch (e) { throw new Error('Server problem (HTTP ' + res.status + ')'); }
+    if (!j.ok) throw new Error(j.error || 'Request failed');
+    return j.result;
+  }
+  const esc = (v) => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const DETAILS = ['preparedBy', 'monitoringLocation', 'subjectProperty', 'caseReference', 'quietStart', 'quietEnd', 'ordinanceName', 'incessantMinutes', 'intermittentMinutes', 'windowHours', 'audioMinMinutes', 'shortBurstWindowMinutes', 'sessionGapMinutes'];
+  $('listenerLink').href = '/listener#api=' + encodeURIComponent(location.origin + '/api/rpc') + '&key=session';
+  // Owner: which client's data is showing ('' = the owner's own).
+  let client = new URLSearchParams(location.search).get('user') || '';
+
+  let data = null, stats = null;
+
+  function currentRange() {
+    const v = $('range').value;
+    const tomorrow = R.addDays(R.startOfDay(Date.now()), 1);
+    if (v === 'custom') {
+      const f = $('from').value, t = $('to').value;
+      if (f && t) {
+        const [fy, fm, fd] = f.split('-').map(Number), [ty, tm, td] = t.split('-').map(Number);
+        return [new Date(fy, fm - 1, fd).getTime(), new Date(ty, tm - 1, td + 1).getTime()];
+      }
+      return [R.addDays(tomorrow, -14), tomorrow];
+    }
+    if (v === 'all') {
+      const times = data.episodes.map(e => Date.parse(e.start)).concat(data.sessions.map(s => Date.parse(s.start))).filter(isFinite);
+      return [times.length ? R.startOfDay(Math.min(...times)) : R.addDays(tomorrow, -7), tomorrow];
+    }
+    return [R.addDays(tomorrow, -Number(v)), tomorrow];
+  }
+
+  function render() {
+    const [from, to] = currentRange();
+    stats = R.analyze(data, from, to);
+    const T = stats.totals;
+
+    const kp = [
+      [T.sustained, 'Sustained episodes (' + data.settings.sustainedMinutes + '+ min)'],
+      [R.fmtDur(T.sustainedMin), 'Sustained barking time'],
+      [T.daysMonitored ? T.daysWithSustained + ' / ' + T.daysMonitored : '0', 'Days with sustained barking'],
+      [T.quietSustained, 'Sustained during quiet hours'],
+      [T.longest ? R.fmtDur(T.longest.durationMin) : '—', 'Longest episode'],
+      [T.episodes, 'Bark clusters (any length)']
+    ];
+    $('kpis').innerHTML = kp.map(k => '<div class="kpi"><b>' + esc(k[0]) + '</b><span>' + esc(k[1]) + '</span></div>').join('');
+    $('findings').innerHTML = stats.findings.map(f => '<li>' + esc(f) + '</li>').join('');
+    renderOrdinance(stats.ordinance);
+    renderSessions(stats.barkSessions);
+
+    $('dayChart').innerHTML = svgBars(
+      stats.days.map(d => d.sustainedMin), stats.days.map(d => Math.max(0, d.allMin - d.sustainedMin)),
+      stats.days.map(d => new Date(d.day).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' })), null);
+    $('hourChart').innerHTML = svgBars(
+      stats.byHourSus, null, stats.byHourSus.map((_, h) => h % 3 === 0 ? R.hourLabel(h).replace(' ', '') : ''),
+      stats.byHourSus.map((_, h) => R.inQuiet(h, data.settings)));
+
+    renderRows();
+  }
+
+  function renderOrdinance(o) {
+    const when = (t) => new Date(t).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    let h = '<div class="rule"><div><b>Incessant: ' + o.incLim + '+ minutes continuous</b><span class="muted">' +
+      (o.longest ? 'Longest episode: ' + esc(R.fmtDur(o.longest.durationMin)) + ' (' + esc(when(o.longest.s)) + ')' : 'No episodes yet') + '</span>';
+    if (o.incessant.length) h += '<ul class="wins">' + o.incessant.slice(-10).reverse().map(e => '<li>' + esc(when(e.s)) + ' – ' + esc(R.fmtTime(e.e)) + ' · ' + esc(R.fmtDur(e.durationMin)) + '</li>').join('') + '</ul>';
+    h += '</div><span class="badge' + (o.incMet ? ' over">EXCEEDED · ' + o.incessant.length : '">Not exceeded') + '</span></div>';
+    h += '<div class="rule"><div><b>Intermittent: ' + o.intLim + '+ minutes within ' + o.winHours + ' hours</b><span class="muted">' +
+      'Highest total in any ' + o.winHours + ' hours: ' + esc(R.fmtDur(o.best.total)) + (o.best.start ? ' (from ' + esc(when(o.best.start)) + ')' : '') + '</span>';
+    if (o.intermittent.length) h += '<ul class="wins">' + o.intermittent.slice(-10).reverse().map(w => '<li>Period from ' + esc(when(w.start)) + ': limit reached ' + esc(when(w.reachedAt)) + ' · ' + esc(R.fmtDur(w.total)) + ' total</li>').join('') + '</ul>';
+    h += '</div><span class="badge' + (o.intMet ? ' over">EXCEEDED · ' + o.intermittent.length : '">Not exceeded') + '</span></div>';
+    $('ord').className = ''; $('ord').innerHTML = h;
+  }
+
+  function renderSessions(list) {
+    $('bsNote').textContent = 'Bursts less than ' + (Number(data.settings.sessionGapMinutes) || 30) + ' minutes apart are grouped into one session.';
+    if (!list.length) { $('bsRows').innerHTML = '<tr><td colspan="7" class="empty">No barking in this period.</td></tr>'; return; }
+    $('bsRows').innerHTML = list.slice().reverse().map(x =>
+      '<tr><td>' + x.n + '</td><td>' + esc(new Date(x.s).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })) + '</td>' +
+      '<td>' + esc(R.fmtTime(x.s)) + '</td><td>' + esc(R.fmtTime(x.e)) + '</td><td>' + x.bursts + '</td>' +
+      '<td>' + esc(R.fmtDur(x.barkingMin)) + '</td><td>' + (x.clips || '—') + '</td></tr>').join('');
+  }
+
+  function renderRows() {
+    const list = ($('susOnly').checked ? stats.sustained : stats.episodes).slice().reverse();
+    if (!list.length) { $('rows').innerHTML = '<tr><td colspan="9" class="empty">No incidents in this period.</td></tr>'; return; }
+    $('rows').innerHTML = list.map(e =>
+      '<tr><td>' + (e.bs || '') + '</td><td>' + esc(new Date(e.s).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })) + '</td>' +
+      '<td>' + esc(R.fmtTime(e.s)) + '</td><td>' + esc(R.fmtTime(e.e)) + '</td>' +
+      '<td>' + esc(R.fmtDur(e.durationMin)) + '</td><td>' + Math.round(e.density) + '%</td>' +
+      '<td>' + (e.peakDb ? e.peakDb.toFixed(0) + ' dBFS' : '—') + '</td>' +
+      '<td><span class="pill' + (e.sustained ? ' sus' : '') + '">' + (e.sustained ? 'Sustained' : 'Short') + '</span></td>' +
+      '<td>' + ((e.clipKeys || []).length ? e.clipKeys.map((k, i) => '<a href="/api/clip?key=' + encodeURIComponent(k) + '" target="_blank">▶ ' + (i + 1) + '</a>').join(' ') : '—') + '</td></tr>'
+    ).join('');
+  }
+
+  function svgBars(v1, v2, labels, shade) {
+    const W = 520, H = 210, L = 30, B = 22, Tp = 8, w = W - L - 4, h = H - B - Tp;
+    const tot = v1.map((v, i) => v + (v2 ? v2[i] : 0));
+    const max = niceMax(Math.max(0, ...tot));
+    const n = v1.length || 1, slot = w / n, bw = Math.max(1.5, slot * 0.68);
+    let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" role="img">';
+    for (let i = 0; i <= 4; i++) {
+      const y = Tp + h - h * i / 4;
+      s += '<line x1="' + L + '" x2="' + (L + w) + '" y1="' + y + '" y2="' + y + '" stroke="#e6e9ee"/>';
+      s += '<text x="' + (L - 5) + '" y="' + (y + 3) + '" text-anchor="end">' + Math.round(max * i / 4) + '</text>';
+    }
+    const every = Math.max(1, Math.ceil(n / 14));
+    v1.forEach((v, i) => {
+      const x = L + i * slot;
+      if (shade && shade[i]) s += '<rect x="' + x + '" y="' + Tp + '" width="' + slot + '" height="' + h + '" fill="#eef0f4"/>';
+      const h1 = h * v / max, h2 = v2 ? h * v2[i] / max : 0, bx = x + (slot - bw) / 2;
+      const title = '<title>' + esc(labels[i] || '') + ': ' + Math.round(tot[i]) + ' min</title>';
+      if (h1) s += '<rect x="' + bx + '" y="' + (Tp + h - h1) + '" width="' + bw + '" height="' + h1 + '" rx="1.5" fill="' + (v2 ? '#b42318' : '#1f2a37') + '">' + title + '</rect>';
+      if (h2) s += '<rect x="' + bx + '" y="' + (Tp + h - h1 - h2) + '" width="' + bw + '" height="' + h2 + '" rx="1.5" fill="#e8a8a0">' + title + '</rect>';
+      if (labels[i] && i % every === 0) s += '<text x="' + (x + slot / 2) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(labels[i]) + '</text>';
+    });
+    s += '<line x1="' + L + '" x2="' + (L + w) + '" y1="' + (Tp + h) + '" y2="' + (Tp + h) + '" stroke="#9aa1aa"/></svg>';
+    return s;
+  }
+  function niceMax(v) {
+    if (v <= 0) return 8;
+    const raw = v / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const m of [1, 2, 5, 10]) if (m * p >= raw) return Math.max(4, 4 * m * p);
+    return 40 * p;
+  }
+
+  /* ---------- Barking timeline: month → day → hour ---------- */
+  const MIN = 60000, HR = 3600000;
+  const now0 = new Date();
+  const tl = { y: now0.getFullYear(), m: now0.getMonth(), d: null, h: null };
+  const hShort = (h) => (h % 12 || 12) + (h < 12 ? 'a' : 'p');
+
+  function tlEpisodes() {
+    return (data ? data.episodes : []).map(e => ({ s: Date.parse(e.start), e: Date.parse(e.end) }))
+      .filter(e => isFinite(e.s) && isFinite(e.e) && e.e >= e.s);
+  }
+  /** Barking (in ms) that falls inside each of n equal slices of [from, to). */
+  function tlBins(eps, from, to, n) {
+    const size = (to - from) / n, v = new Array(n).fill(0);
+    eps.forEach(e => {
+      const a = Math.max(e.s, from), b = Math.min(e.e === e.s ? e.s + 1000 : e.e, to);
+      if (b <= a) return;
+      for (let i = Math.floor((a - from) / size); i < n && from + i * size < b; i++) {
+        const lo = from + i * size, hi = lo + size;
+        v[i] += Math.max(0, Math.min(b, hi) - Math.max(a, lo));
+      }
+    });
+    return v;
+  }
+  function tlNice(v) {
+    if (v <= 0) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+    return 10 * p;
+  }
+
+  function tlChart(o) {
+    const W = 420, H = 230, L = 34, RT = 410, T = 10, B = 186, from = o.from, to = o.to, span = to - from;
+    const v = o.values, n = v.length, mx = o.fixedMax || tlNice(Math.max(...v, o.minMax || 0));
+    const X = (t) => L + (t - from) / span * (RT - L), Xi = (i) => L + (i + 0.5) / n * (RT - L), Y = (y) => B - y / mx * (B - T);
+    let s = '<svg class="tlsvg" viewBox="0 0 ' + W + ' ' + H + '" width="100%" role="img" aria-label="' + esc(o.aria) + '">';
+    (o.shade || []).forEach(r => { s += '<rect x="' + X(r.a) + '" y="' + T + '" width="' + (X(r.b) - X(r.a)) + '" height="' + (B - T) + '" fill="#eef0f4"/>'; });
+    (o.bands || []).forEach((b, i) => { if (i) s += '<line x1="' + X(b.a) + '" x2="' + X(b.a) + '" y1="' + T + '" y2="' + B + '" stroke="#e6e9ee"/>'; });
+    [0, 0.5, 1].forEach(f => {
+      const y = Y(mx * f);
+      s += '<line x1="' + L + '" x2="' + RT + '" y1="' + y + '" y2="' + y + '" stroke="' + (f ? '#e6e9ee' : '#9aa1aa') + '"/>';
+      s += '<text x="' + (L - 5) + '" y="' + (y + 3) + '" text-anchor="end">' + (+(mx * f).toFixed(1)) + '</text>';
+    });
+    const C = '#0b62c4';
+    let run = [];
+    const flush = () => {
+      if (!run.length) return;
+      if (run.length === 1) s += '<circle cx="' + Xi(run[0]) + '" cy="' + Y(v[run[0]]) + '" r="3" fill="' + C + '"/>';
+      else {
+        const p = run.map(i => Xi(i).toFixed(1) + ',' + Y(v[i]).toFixed(1)).join(' ');
+        s += '<polygon points="' + Xi(run[0]) + ',' + B + ' ' + p + ' ' + Xi(run[run.length - 1]) + ',' + B + '" fill="' + C + '" fill-opacity=".12"/>';
+        s += '<polyline points="' + p + '" fill="none" stroke="' + C + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+      }
+      run = [];
+    };
+    v.forEach((y, i) => { if (y > 0.001) run.push(i); else flush(); });
+    flush();
+    o.ticks.forEach(t => { s += '<text x="' + X(t.t) + '" y="' + (B + 14) + '" text-anchor="middle">' + esc(t.label) + '</text>'; });
+    s += '<text x="' + L + '" y="' + (H - 4) + '">' + esc(o.yLabel) + '</text>';
+    (o.bands || []).forEach((b, i) => {
+      s += '<rect class="tlhit" data-i="' + i + '" x="' + X(b.a) + '" y="' + T + '" width="' + (X(b.b) - X(b.a)) + '" height="' + (B - T + 16) + '" fill="transparent"><title>' + esc(b.label) + '</title></rect>';
+    });
+    return s + '</svg>';
+  }
+
+  function quietShade(dayStart) {
+    const out = [];
+    for (let h = 0; h < 24; h++) if (R.inQuiet(h, data.settings)) out.push({ a: new Date(dayStart).setHours(h), b: new Date(dayStart).setHours(h + 1) });
+    return out;
+  }
+
+  function renderTimeline() {
+    if (!data) return;
+    const eps = tlEpisodes(), mins = (ms) => ms / MIN;
+    const fmtMin = (m) => m > 0 && m < 1 ? '<1 min' : R.fmtDur(m);
+    let o, title, sub, onPick = null;
+    if (tl.d === null) {
+      const from = new Date(tl.y, tl.m, 1).getTime(), to = new Date(tl.y, tl.m + 1, 1).getTime();
+      const nDays = new Date(tl.y, tl.m + 1, 0).getDate();
+      const raw = tlBins(eps, from, to, Math.round((to - from) / HR));
+      const bands = [];
+      for (let d = 1; d <= nDays; d++) bands.push({ a: new Date(tl.y, tl.m, d).getTime(), b: new Date(tl.y, tl.m, d + 1).getTime(), label: new Date(tl.y, tl.m, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) + ' — tap to open' });
+      title = new Date(tl.y, tl.m, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+      sub = fmtMin(mins(raw.reduce((a, b) => a + b, 0))) + ' of barking this month · tap a day to open it';
+      o = { from, to, values: raw.map(mins), bands, yLabel: 'Minutes of barking per hour', minMax: 1,
+        ticks: [1, 8, 15, 22, 29].filter(d => d <= nDays).map(d => ({ t: new Date(tl.y, tl.m, d, 12).getTime(), label: (tl.m + 1) + '/' + d })),
+        aria: 'Barking per hour for ' + title };
+      onPick = (i) => { tl.d = i + 1; tl.h = null; };
+    } else if (tl.h === null) {
+      const from = new Date(tl.y, tl.m, tl.d).getTime(), to = new Date(tl.y, tl.m, tl.d + 1).getTime();
+      const raw = tlBins(eps, from, to, Math.round((to - from) / (10 * MIN)));
+      const bands = [];
+      for (let h = 0; h < 24; h++) bands.push({ a: new Date(tl.y, tl.m, tl.d, h).getTime(), b: new Date(tl.y, tl.m, tl.d, h + 1).getTime(), label: R.hourLabel(h) + ' — tap to open' });
+      title = new Date(from).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+      sub = fmtMin(mins(raw.reduce((a, b) => a + b, 0))) + ' of barking this day · tap an hour to open it';
+      o = { from, to, values: raw.map(mins), bands, shade: quietShade(from), yLabel: 'Minutes of barking per 10 minutes', minMax: 1,
+        ticks: [0, 6, 12, 18, 24].map(h => ({ t: new Date(tl.y, tl.m, tl.d, h).getTime(), label: hShort(h % 24) })),
+        aria: 'Barking per 10 minutes on ' + title };
+      onPick = (i) => { tl.h = i; };
+    } else {
+      const from = new Date(tl.y, tl.m, tl.d, tl.h).getTime(), to = from + HR;
+      const raw = tlBins(eps, from, to, 60);
+      const n = eps.filter(e => e.s < to && Math.max(e.e, e.s + 1000) > from).length;
+      title = new Date(from).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) + ' · ' + R.hourLabel(tl.h) + ' to ' + R.hourLabel((tl.h + 1) % 24);
+      sub = fmtMin(mins(raw.reduce((a, b) => a + b, 0))) + ' of barking this hour · ' + n + ' burst' + (n === 1 ? '' : 's');
+      o = { from, to, values: raw.map(ms => ms / 1000), shade: R.inQuiet(tl.h, data.settings) ? [{ a: from, b: to }] : [], yLabel: 'Seconds of barking per minute', fixedMax: 60,
+        ticks: [0, 15, 30, 45, 60].map(m => ({ t: from + m * MIN, label: ':' + String(m % 60 || (m ? 60 : 0)).padStart(2, '0') })),
+        aria: 'Barking per minute, ' + title };
+    }
+    $('tlTitle').textContent = title;
+    $('tlSub').textContent = sub;
+    $('tlChart').innerHTML = tlChart(o);
+    $('tlBack').style.display = tl.d === null ? 'none' : '';
+    $('tlNav').style.display = tl.d === null ? '' : 'none';
+    $('tlNext').disabled = tl.y > now0.getFullYear() || (tl.y === now0.getFullYear() && tl.m >= now0.getMonth());
+    if (onPick) $('tlChart').querySelectorAll('.tlhit').forEach(r => { r.onclick = () => { onPick(+r.dataset.i); renderTimeline(); }; });
+  }
+  $('tlPrev').onclick = () => { tl.m--; if (tl.m < 0) { tl.m = 11; tl.y--; } renderTimeline(); };
+  $('tlNext').onclick = () => { tl.m++; if (tl.m > 11) { tl.m = 0; tl.y++; } renderTimeline(); };
+  $('tlBack').onclick = () => { if (tl.h !== null) tl.h = null; else tl.d = null; renderTimeline(); };
+
+  function showLive() {
+    const last = data.sessions.map(s => ({ s: s, t: Date.parse(s.lastBeat || s.start) }))
+      .filter(x => isFinite(x.t)).sort((a, b) => b.t - a.t)[0];
+    if (!last) { $('liveTxt').textContent = 'Listener has not run yet'; return; }
+    const mins = Math.round((Date.now() - last.t) / 60000);
+    const online = last.s.status === 'Running' && mins <= 12;
+    $('liveDot').className = 'dot' + (online ? ' on' : '');
+    $('liveTxt').textContent = online
+      ? 'Listener online · checked in ' + (mins <= 1 ? 'just now' : mins + ' min ago')
+      : 'Listener offline · last seen ' + new Date(last.t).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  }
+
+  async function load() {
+    $('refresh').disabled = true;
+    try {
+      data = await api('/api/dashboard' + (client ? '?user=' + encodeURIComponent(client) : ''));
+      DETAILS.forEach(k => { $(k).value = data.settings[k]; });
+      showClients();
+      render(); renderTimeline(); showLive();
+    } catch (e) {
+      $('findings').innerHTML = '<li>Could not load data: ' + esc(e.message || e) + '</li>';
+    } finally { $('refresh').disabled = false; }
+  }
+
+  $('range').onchange = () => { $('customBox').style.display = $('range').value === 'custom' ? '' : 'none'; if (data) render(); };
+  $('from').onchange = $('to').onchange = () => { if (data) render(); };
+  $('refresh').onclick = load;
+  $('susOnly').onchange = renderRows;
+
+  $('saveDetails').onclick = async () => {
+    const s = {}; DETAILS.forEach(k => { s[k] = $(k).value; });
+    try { data.settings = await api('/api/settings', { user: client, settings: s }); render(); renderTimeline(); $('msg').textContent = 'Saved'; setTimeout(() => $('msg').textContent = '', 2500); }
+    catch (e) { $('msg').textContent = 'Save failed: ' + (e.message || e); }
+  };
+
+  $('pdfBtn').onclick = () => {
+    if (!stats) return;
+    if (!window.jspdf) { alert('The PDF library did not load. Check your connection and refresh.'); return; }
+    const s = Object.assign({}, data.settings);
+    DETAILS.forEach(k => { s[k] = $(k).value; });
+    const doc = R.buildPdf(window.jspdf.jsPDF, stats, s);
+    const d = (t) => { const x = new Date(t); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); };
+    const who = data.user.role === 'owner' ? '' : (data.user.name || data.user.email).replace(/[^\w-]+/g, '-') + '_';
+    doc.save('Barking-Report_' + who + d(stats.from) + '_to_' + d(stats.to - 1) + '.pdf');
+  };
+
+  function showClients() {
+    const u = data.user;
+    $('whoTitle').textContent = '· ' + (u.name || u.email);
+    if (!data.accounts || data.accounts.length < 2) return;
+    $('clientBar').style.display = '';
+    const sel = $('client');
+    sel.innerHTML = data.accounts.map(a => '<option value="' + (a.role === 'owner' ? '' : esc(a.email)) + '">' +
+      esc((a.name || a.email) + (a.role === 'owner' ? ' (you)' : ' · ' + a.email)) + '</option>').join('');
+    sel.value = client;
+  }
+  $('client').onchange = () => {
+    client = $('client').value;
+    history.replaceState(null, '', client ? '?user=' + encodeURIComponent(client) : location.pathname);
+    load();
+  };
+
+  load();
+  setInterval(() => { if (document.visibilityState === 'visible') load(); }, 5 * 60000);
+})();
+</script>
+</body>
+</html>

@@ -75,6 +75,12 @@ export default {
         return await googleCallback(req, env, url);
       }
       if (p === '/' || p === '/app') return asset(env, url, '/cf/app');
+      if (p === '/dashboard') {
+        await ensureSchema(env);
+        if (!(await currentUser(req, env))) return Response.redirect(url.origin + '/', 302);
+        return asset(env, url, '/cf/dashboard');
+      }
+      if (p === '/report.js') return reportScript(env, url);
       if (p === '/listener') {
         await ensureSchema(env);
         const me = await currentUser(req, env);
@@ -97,6 +103,14 @@ async function asset(env, url, path) {
   const h = new Headers(res.headers);
   h.set('cache-control', 'no-cache');
   return new Response(res.body, { status: res.status, headers: h });
+}
+
+// The analytics + PDF code is shared with the Apps Script dashboard; strip its <script> wrapper.
+async function reportScript(env, url) {
+  const res = await env.ASSETS.fetch(new Request(new URL('/apps-script/Report.html', url.origin)));
+  if (!res.ok) return new Response('Not found', { status: 404 });
+  const js = (await res.text()).replace(/^\s*<script>/, '').replace(/<\/script>\s*$/, '');
+  return new Response(js, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } });
 }
 
 /* ================================================================ helpers */
@@ -344,6 +358,17 @@ async function handleApi(req, env, ctx, url) {
     return okRes({ user: who, episodes: eps.map(epToObj), clips });
   }
   if (p === '/api/clip' && method === 'GET') return serveClip(req, env, me, url.searchParams.get('key'));
+  if (p === '/api/dashboard' && method === 'GET') {
+    // Testers only ever get their own data; the owner can pick any account.
+    const target = await dashboardTarget(env, me, url.searchParams.get('user'));
+    if (!target) return errRes('No such account.', 404);
+    return okRes(await dashboardData(env, me, target));
+  }
+  if (p === '/api/settings' && method === 'POST') {
+    const target = await dashboardTarget(env, me, body.user);
+    if (!target) return errRes('No such account.', 404);
+    return okRes(await saveSettingsFor(env, target, body.settings));
+  }
   if (p === '/api/feedback' && method === 'GET') {
     const q = isOwner
       ? env.DB.prepare('SELECT * FROM feedback ORDER BY created DESC LIMIT 300')
@@ -399,6 +424,34 @@ async function handleApi(req, env, ctx, url) {
   }
   if (p === '/api/admin/sync' && method === 'POST') return okRes(await runSync(env));
   return errRes('Not found', 404);
+}
+
+async function dashboardTarget(env, me, user) {
+  const email = normEmail(user);
+  if (me.role !== 'owner' || !email || email === me.email) return me;
+  return await env.DB.prepare('SELECT email, name, role FROM users WHERE email = ?').bind(email).first();
+}
+
+// Same shape as the Apps Script getDashboardData, so the shared report code works unchanged.
+async function dashboardData(env, me, target) {
+  const [eps, ses, clips] = await env.DB.batch([
+    env.DB.prepare('SELECT * FROM episodes WHERE user = ? ORDER BY start').bind(target.email),
+    env.DB.prepare('SELECT * FROM listen_sessions WHERE user = ? ORDER BY started').bind(target.email),
+    env.DB.prepare('SELECT key, episode_id, name FROM clips WHERE user = ? AND in_r2 = 1 ORDER BY name').bind(target.email)
+  ]);
+  const byEp = {};
+  clips.results.forEach((c) => { (byEp[c.episode_id] = byEp[c.episode_id] || []).push(c.key); });
+  const out = {
+    user: { email: target.email, name: target.name || '', role: target.role },
+    episodes: eps.results.map((r) => Object.assign(epToObj(r), { clipsUrl: '', clipKeys: byEp[r.id] || [], clipCount: (byEp[r.id] || []).length })),
+    sessions: ses.results.map((r) => ({ id: r.id, device: r.device || '', start: r.started || '', lastBeat: r.last_beat || '', stopped: r.stopped || '', status: r.status || '' })),
+    settings: await settingsFor(env, target),
+    generated: nowIso()
+  };
+  if (me.role === 'owner') {
+    out.accounts = (await env.DB.prepare(`SELECT email, name, role FROM users ORDER BY (role = 'owner') DESC, name`).all()).results;
+  }
+  return out;
 }
 
 async function serveClip(req, env, me, key) {
