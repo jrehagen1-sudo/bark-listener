@@ -137,6 +137,18 @@ object Live {
     @Volatile var todaySustained = 0
     @Volatile var todayMinutes = 0.0
     private val lines = ArrayDeque<String>()
+    private val trend = ArrayDeque<Pair<Long, Double>>()
+    const val TREND_MS = 3 * 60_000L
+
+    /** Bark label for one frame, kept for the last 3 minutes (the trend line on the screen). */
+    @Synchronized
+    fun addPoint(t: Long, v: Double) {
+        trend.addLast(t to v)
+        while (trend.isNotEmpty() && trend.first().first < t - TREND_MS) trend.removeFirst()
+    }
+
+    @Synchronized
+    fun points(): List<Pair<Long, Double>> = ArrayList(trend)
     private val fmt = SimpleDateFormat("h:mm:ss a", Locale.US)
 
     @Synchronized

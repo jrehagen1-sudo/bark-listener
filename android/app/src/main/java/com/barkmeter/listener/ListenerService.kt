@@ -299,6 +299,7 @@ class ListenerService : Service() {
 
                 Live.score = s.bark
                 Live.barkRaw = s.raw
+                Live.addPoint(System.currentTimeMillis(), s.raw)
                 Live.db = db
                 // Top 3 sounds this frame (highest score per label), for checking what the detector hears.
                 val best = HashMap<String, Double>()

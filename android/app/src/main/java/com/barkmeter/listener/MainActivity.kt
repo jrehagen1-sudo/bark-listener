@@ -46,6 +46,7 @@ class MainActivity : Activity() {
     private lateinit var linkMsg: TextView
     private lateinit var account: TextView
     private lateinit var statusTxt: TextView
+    private lateinit var trendView: TrendView
     private lateinit var subTxt: TextView
     private lateinit var problemTxt: TextView
     private lateinit var meterTxt: TextView
@@ -188,6 +189,8 @@ class MainActivity : Activity() {
             }
         )
         subTxt.text = Live.sub
+        trendView.threshold = prefs.settings?.optDouble("threshold", 0.25)?.takeIf { !it.isNaN() } ?: 0.25
+        trendView.invalidate()
         problemTxt.text = Live.problem
         problemTxt.visibility = if (Live.problem.isEmpty()) View.GONE else View.VISIBLE
         meterTxt.text = if (Live.running) String.format(
@@ -267,7 +270,18 @@ class MainActivity : Activity() {
         problemTxt = text("", 14f, color = "#B54708")
         meterTxt = text("", 13f, color = "#4B5563")
         todayTxt = text("", 14f, color = "#1F2A37")
-        statusCard.addView(statusTxt)
+        // Title with the live 3-minute Bark label trend line filling the space after it.
+        val head = hbox()
+        head.addView(statusTxt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        val trendCol = vbox()
+        trendView = TrendView(this)
+        trendCol.addView(trendView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
+        val labels = hbox()
+        labels.addView(text("3 min ago", 11f, color = "#6B7480"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        labels.addView(text("now", 11f, color = "#6B7480"))
+        trendCol.addView(labels)
+        head.addView(trendCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
+        statusCard.addView(head)
         statusCard.addView(subTxt)
         statusCard.addView(problemTxt, lp(top = 6))
         statusCard.addView(meterTxt, lp(top = 8))
