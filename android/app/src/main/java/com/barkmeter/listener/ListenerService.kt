@@ -278,6 +278,9 @@ class ListenerService : Service() {
 
                 try { writer?.write(pcm, FRAME) } catch (e: Exception) { Live.log("Recording error: " + e.message) }
 
+                // Turn quiet sound up for the detector only (the recording and the dB level are unchanged).
+                Live.gain = if (prefs.boost) Boost.apply(floats) else 1.0
+
                 val cats = ArrayList<Pair<String, Double>>()
                 try {
                     val audio = AudioData.create(fmt, FRAME)

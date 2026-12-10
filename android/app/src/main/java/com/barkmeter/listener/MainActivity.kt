@@ -191,8 +191,9 @@ class MainActivity : Activity() {
         problemTxt.text = Live.problem
         problemTxt.visibility = if (Live.problem.isEmpty()) View.GONE else View.VISIBLE
         meterTxt.text = if (Live.running) String.format(
-            Locale.US, "Bark score %.2f (needs %.2f) · Bark label %.2f\nLevel %.0f dBFS · %s microphone\nTop sounds: %s",
-            Live.score, prefs.settings?.optDouble("threshold", 0.25) ?: 0.25, Live.barkRaw, Live.db, Live.micName, Live.top
+            Locale.US, "Bark score %.2f (needs %.2f) · Bark label %.2f\nLevel %.0f dBFS · %s microphone · boost %s\nTop sounds: %s",
+            Live.score, prefs.settings?.optDouble("threshold", 0.25) ?: 0.25, Live.barkRaw, Live.db, Live.micName,
+            if (Live.gain > 1.05) String.format(Locale.US, "%.1f×", Live.gain) else "off", Live.top
         ) else ""
         meterTxt.visibility = if (Live.running) View.VISIBLE else View.GONE
         todayTxt.text = String.format(
@@ -352,6 +353,16 @@ class MainActivity : Activity() {
                 }.show()
         }
         col.addView(b, lp(top = 6))
+        col.addView(text("Volume boost", 15f, bold = true), lp(top = 12))
+        col.addView(text("Turns quiet sound up (up to 20×) before the detector listens. Recordings are not changed.", 13f, color = "#6B7480"))
+        val bb = button(if (prefs.boost) "On (automatic)" else "Off", "#1F2A37") {}
+        bb.textSize = 14f
+        bb.setOnClickListener {
+            prefs.boost = !prefs.boost
+            bb.text = if (prefs.boost) "On (automatic)" else "Off"
+            Live.log("Volume boost " + if (prefs.boost) "on" else "off")
+        }
+        col.addView(bb, lp(top = 6))
         return col
     }
 

@@ -161,6 +161,31 @@ class ClipKeeper<T> {
 }
 
 /**
+ * Volume boost for the detector: raises quiet frames so their loudest point reaches about half of
+ * full scale, by at most maxGain (20x = 26 dB) so background hiss is not blown up.
+ * Changes [samples] in place and returns the gain used.
+ */
+object Boost {
+    const val MAX_GAIN = 20.0
+    private const val TARGET_PEAK = 0.5
+
+    fun apply(samples: FloatArray, maxGain: Double = MAX_GAIN): Double {
+        var peak = 0f
+        for (v in samples) {
+            val a = if (v < 0) -v else v
+            if (a > peak) peak = a
+        }
+        if (peak <= 0f) return 1.0
+        val g = (TARGET_PEAK / peak).coerceIn(1.0, maxGain)
+        if (g > 1.0) {
+            val gf = g.toFloat()
+            for (i in samples.indices) samples[i] *= gf
+        }
+        return g
+    }
+}
+
+/**
  * Bark score for one frame. A frame counts only when a bark label is the strongest sound in it:
  * if talking, music, a vehicle, a siren or anything else scores higher, the frame is not a bark.
  */

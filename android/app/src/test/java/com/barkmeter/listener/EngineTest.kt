@@ -107,3 +107,31 @@ class EngineTest {
         assertFalse(r.rejected)
     }
 }
+
+class BoostTest {
+    @Test
+    fun raisesQuietSoundUpToTwentyTimes() {
+        val quiet = FloatArray(100) { if (it % 2 == 0) 0.001f else -0.001f }
+        assertEquals(20.0, Boost.apply(quiet), 1e-9)
+        assertEquals(0.02f, quiet[0], 1e-6f)
+    }
+
+    @Test
+    fun bringsPeakToHalfScale() {
+        val s = FloatArray(10) { 0f }.also { it[3] = -0.1f }
+        assertEquals(5.0, Boost.apply(s), 1e-6)
+        assertEquals(-0.5f, s[3], 1e-6f)
+    }
+
+    @Test
+    fun leavesLoudSoundAlone() {
+        val loud = floatArrayOf(0.9f, -0.7f)
+        assertEquals(1.0, Boost.apply(loud), 0.0)
+        assertEquals(0.9f, loud[0], 0f)
+    }
+
+    @Test
+    fun silenceUnchanged() {
+        assertEquals(1.0, Boost.apply(FloatArray(5)), 0.0)
+    }
+}

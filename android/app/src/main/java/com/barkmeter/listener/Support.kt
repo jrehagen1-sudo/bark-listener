@@ -55,6 +55,11 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("micMode", 0)
         set(v) = sp.edit().putInt("micMode", v).apply()
 
+    /** Turns quiet sound up before the detector hears it (recordings are not changed). */
+    var boost: Boolean
+        get() = sp.getBoolean("boost", true)
+        set(v) = sp.edit().putBoolean("boost", v).apply()
+
     val linked: Boolean get() = !token.isNullOrEmpty()
 
     fun unlink() {
@@ -124,6 +129,7 @@ object Live {
     @Volatile var db = -120.0
     @Volatile var top = ""
     @Volatile var barkRaw = 0.0
+    @Volatile var gain = 1.0
     @Volatile var micName = ""
     @Volatile var queue = 0
     @Volatile var problem = ""
