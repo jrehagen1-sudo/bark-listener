@@ -50,6 +50,11 @@ class Prefs(ctx: Context) {
         get() = sp.getString("settings", null)?.let { try { JSONObject(it) } catch (e: Exception) { null } }
         set(v) = sp.edit().putString("settings", v?.toString()).apply()
 
+    /** Microphone mode: 0 = standard (default, what Chrome uses), 1 = voice recognition, 2 = unprocessed. */
+    var micMode: Int
+        get() = sp.getInt("micMode", 0)
+        set(v) = sp.edit().putInt("micMode", v).apply()
+
     val linked: Boolean get() = !token.isNullOrEmpty()
 
     fun unlink() {
@@ -118,6 +123,8 @@ object Live {
     @Volatile var score = 0.0
     @Volatile var db = -120.0
     @Volatile var top = ""
+    @Volatile var barkRaw = 0.0
+    @Volatile var micName = ""
     @Volatile var queue = 0
     @Volatile var problem = ""
     @Volatile var todayEpisodes = 0

@@ -191,7 +191,8 @@ class MainActivity : Activity() {
         problemTxt.text = Live.problem
         problemTxt.visibility = if (Live.problem.isEmpty()) View.GONE else View.VISIBLE
         meterTxt.text = if (Live.running) String.format(
-            Locale.US, "Bark score %.2f · level %.0f dBFS\nLoudest sound: %s", Live.score, Live.db, Live.top
+            Locale.US, "Bark score %.2f (needs %.2f) · Bark label %.2f\nLevel %.0f dBFS · %s microphone\nTop sounds: %s",
+            Live.score, prefs.settings?.optDouble("threshold", 0.25) ?: 0.25, Live.barkRaw, Live.db, Live.micName, Live.top
         ) else ""
         meterTxt.visibility = if (Live.running) View.VISIBLE else View.GONE
         todayTxt.text = String.format(
@@ -299,6 +300,7 @@ class MainActivity : Activity() {
         }) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
+        setup.addView(micPicker())
         setup.addView(text("Samsung phones: also go to Settings → Battery → Background usage limits → Never sleeping apps, and add Bark Meter. Keep the phone plugged in.", 13f, color = "#6B7480"), lp(top = 8))
         mainBox.addView(setup)
 
@@ -330,6 +332,27 @@ class MainActivity : Activity() {
         root.addView(mainBox)
 
         return scroll
+    }
+
+    /** Lets the owner try another microphone mode if barks score low (takes effect on the next Start). */
+    private fun micPicker(): View {
+        val names = arrayOf("Standard (recommended)", "Voice recognition", "Unprocessed")
+        val col = vbox().apply { setPadding(0, dp(8), 0, dp(8)) }
+        col.addView(text("Microphone mode", 15f, bold = true))
+        col.addView(text("If barks score low, try another mode, then tap Stop and Start.", 13f, color = "#6B7480"))
+        val b = button(names[prefs.micMode.coerceIn(0, 2)], "#1F2A37") {}
+        b.textSize = 14f
+        b.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("Microphone mode")
+                .setSingleChoiceItems(names, prefs.micMode.coerceIn(0, 2)) { d, which ->
+                    prefs.micMode = which
+                    b.text = names[which]
+                    Live.log("Microphone mode: " + names[which] + (if (Live.running) " (tap Stop, then Start)" else ""))
+                    d.dismiss()
+                }.show()
+        }
+        col.addView(b, lp(top = 6))
+        return col
     }
 
     /* ---------- small view helpers */

@@ -213,13 +213,19 @@ class ListenerService : Service() {
                     .build()
             )
             val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            // VOICE_RECOGNITION = the microphone with as little processing as possible (like the web Listener's
-            // echo cancellation, noise suppression and auto gain all switched off).
+            // Standard microphone by default (what Chrome uses for the web Listener); the other modes
+            // can be picked in the app if a phone's standard mic filters out barking.
+            val (source, micName) = when (prefs.micMode) {
+                1 -> MediaRecorder.AudioSource.VOICE_RECOGNITION to "voice recognition"
+                2 -> MediaRecorder.AudioSource.UNPROCESSED to "unprocessed"
+                else -> MediaRecorder.AudioSource.MIC to "standard"
+            }
+            Live.micName = micName
             record = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
+                source, RATE, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, max(minBuf, FRAME * 2 * 2)
             )
-            if (record.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Microphone not available")
+            if (record.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Microphone not available ($micName mode). Try the Standard microphone.")
             record.startRecording()
 
             prefs.settings?.let { newSettings.compareAndSet(null, it) }
@@ -289,9 +295,14 @@ class ListenerService : Service() {
                 recordStep(t, s.bark >= cfg.threshold, (cfg.frameSec * 1000).toLong())
 
                 Live.score = s.bark
+                Live.barkRaw = s.raw
                 Live.db = db
-                Live.top = if (s.top.isEmpty()) "–" else String.format(Locale.US, "%s (%.2f)", s.top, s.topScore) +
-                    if (s.rejected && s.raw >= cfg.threshold) " · not counted, ${s.otherName} louder than bark" else ""
+                // Top 3 sounds this frame (highest score per label), for checking what the detector hears.
+                val best = HashMap<String, Double>()
+                for ((n, v) in cats) if (v > (best[n] ?: -1.0)) best[n] = v
+                Live.top = best.entries.sortedByDescending { it.value }.take(3)
+                    .joinToString(", ") { String.format(Locale.US, "%s %.2f", it.key, it.value) }.ifEmpty { "–" } +
+                    if (s.rejected && s.raw >= cfg.threshold) "\nNot counted: ${s.otherName} louder than the bark" else ""
                 if (eng.active) {
                     val ms = eng.runningMs(System.currentTimeMillis())
                     Live.status = "Barking detected"
