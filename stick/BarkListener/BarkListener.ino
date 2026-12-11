@@ -456,6 +456,7 @@ void pageLine(int i, const String& text, uint16_t color, int rightPad = 0) {
   auto& d = M5.Display;
   int y = i * 27;
   d.fillRect(0, y, 240 - rightPad, 27, TFT_BLACK);
+  d.setTextSize(1);                    // the main page leaves size 3 set; fonts scale with it
   d.setFont(&fonts::FreeSansBold12pt7b);
   if (d.textWidth(text) > 236 - rightPad) d.setFont(&fonts::FreeSansBold9pt7b);
   d.setTextColor(color);
