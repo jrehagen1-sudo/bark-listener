@@ -85,6 +85,17 @@
     </div>
   </div>
 
+  <div class="card">
+    <h2>Bark Stick listeners</h2>
+    <p class="sub" style="margin-top:0">Small plug-in listeners. Put the Stick on Wi-Fi, press its side button, and type the 6-character code from its screen.</p>
+    <div class="row" style="flex-wrap:nowrap">
+      <input id="stickCode" placeholder="Code, e.g. A1B2C3" maxlength="7" autocomplete="off" style="text-transform:uppercase">
+      <button class="go" id="stickBtn">Link</button>
+    </div>
+    <div class="msg" id="stickMsg"></div>
+    <ul id="stickList"></ul>
+  </div>
+
   <div class="tabs" id="tabs">
     <button data-p="log" class="on">My log</button>
     <button data-p="fb">Feedback</button>
@@ -202,6 +213,7 @@
     if (me.role === 'owner') $('dashNote').textContent = 'Charts, ordinance check, incidents, timeline and the PDF report. Pick any client at the top.';
     $('fbListTitle').textContent = me.role === 'owner' ? 'All feedback' : 'Your feedback';
     show('log');
+    loadSticks();
   }
   document.querySelectorAll('#tabs button').forEach((b) => { b.onclick = () => show(b.dataset.p); });
   function show(p) {
@@ -343,6 +355,47 @@
       $('codeBox').classList.remove('hidden');
     } catch (e) { alert(e.message); }
     $('codeBtn').disabled = false;
+  };
+
+  /* ---------------- Bark Sticks */
+  function ago(iso) {
+    const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+    if (!(m >= 0)) return 'never';
+    if (m < 1) return 'just now';
+    if (m < 60) return m + ' min ago';
+    if (m < 1440) return Math.round(m / 60) + ' h ago';
+    return Math.round(m / 1440) + ' days ago';
+  }
+  async function loadSticks() {
+    const list = $('stickList');
+    try {
+      const rows = await api('/api/sticks');
+      list.replaceChildren(...rows.map((r) => {
+        const online = Date.now() - Date.parse(r.last_seen) < 12 * 60000;
+        const b = el('button', { class: 'ghost', style: 'padding:6px 10px' }, 'Unlink');
+        b.onclick = async () => {
+          if (!confirm('Unlink ' + r.name + '? Its recordings stay in your log.')) return;
+          try { await api('/api/stick/unlink', { code: r.code }); loadSticks(); } catch (e) { alert(e.message); }
+        };
+        return el('li', {}, el('div', { class: 'row' },
+          el('div', {}, el('b', {}, r.name),
+            el('span', { class: 'pill', style: online ? 'background:var(--accent);color:#04160a' : '' }, online ? 'Online' : 'Offline'),
+            el('div', { class: 'sub' }, 'Last check-in ' + ago(r.last_seen) + (me.role === 'owner' && r.user !== me.email ? ' · ' + r.user : ''))),
+          b));
+      }));
+    } catch (e) { list.replaceChildren(); }
+  }
+  $('stickBtn').onclick = async () => {
+    const code = $('stickCode').value.trim();
+    $('stickMsg').className = 'msg'; $('stickMsg').textContent = '';
+    $('stickBtn').disabled = true;
+    try {
+      await api('/api/stick/claim', { code });
+      $('stickMsg').className = 'msg ok'; $('stickMsg').textContent = 'Linked. Recordings from this Stick will show in your log.';
+      $('stickCode').value = '';
+      loadSticks();
+    } catch (e) { $('stickMsg').textContent = e.message; }
+    $('stickBtn').disabled = false;
   };
 
   /* ---------------- start */

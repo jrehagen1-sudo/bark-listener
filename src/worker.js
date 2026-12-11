@@ -7,6 +7,7 @@
  *   cron         every 5 min: two-way sync with the Google Sheet + Drive through Apps Script
  *
  *   /auth/google      "Sign in with Google" (approved emails only; set on the Admin tab)
+ *   /api/stick/hello, /api/stick/clip   Bark Stick (M5StickC) check-in and 10 s WAV uploads
  *
  * Secrets (Worker → Settings → Variables and Secrets):
  *   APPS_SCRIPT_URL       the Apps Script web app address (ends in /exec)
@@ -49,7 +50,9 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS clips (key TEXT PRIMARY KEY, user TEXT, episode_id TEXT, name TEXT, size INTEGER,
      mime TEXT, created TEXT, drive_id TEXT, in_r2 INTEGER DEFAULT 0, tries INTEGER DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS clips_drive ON clips (drive_id)`,
-  `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`
+  `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
+  `CREATE TABLE IF NOT EXISTS sticks (code TEXT PRIMARY KEY, secret_hash TEXT, user TEXT, name TEXT,
+     created TEXT, last_seen TEXT, session_id TEXT)`
 ];
 
 let schemaReady = null;
@@ -67,6 +70,10 @@ export default {
     const url = new URL(req.url);
     const p = url.pathname;
     try {
+      if (p === '/api/stick/hello' || p === '/api/stick/clip') {
+        await ensureSchema(env);
+        return await handleStickDevice(req, env, url);
+      }
       if (p.startsWith('/api/')) {
         await ensureSchema(env);
         return await handleApi(req, env, ctx, url);
@@ -263,6 +270,150 @@ async function claimDevice(env, b) {
   return okRes({ token: tok, email: u.email, name: u.name, role: u.role });
 }
 
+/* ================================================================ Bark Stick (M5StickC Plus)
+ * The Stick shows a 6-character code (end of its Wi-Fi MAC) and makes its own random key on first start.
+ * Its first check-in registers code + key (unlinked). The user types the code on the website to link it.
+ * Uploads: POST /api/stick/clip?code=&clip=&part=N, body = one 10 s WAV; then ...&end=1&parts=&bark=&peak=
+ * Device requests send  Authorization: Bearer <key>. */
+
+const STICK_SEG_SEC = 10;      // seconds per uploaded WAV part
+const STICK_TRIGGER_SEC = 10;  // barking before a recording starts
+
+async function stickAuth(req, env, url) {
+  const code = String(url.searchParams.get('code') || '').toUpperCase();
+  if (!/^[0-9A-F]{6}$/.test(code)) return { err: errRes('Bad device code', 400) };
+  const m = /^Bearer\s+([0-9a-fA-F]{32,128})$/.exec(req.headers.get('authorization') || '');
+  if (!m) return { err: errRes('Missing device key', 401) };
+  const h = await sha256hex(m[1].toLowerCase());
+  let row = await env.DB.prepare('SELECT * FROM sticks WHERE code = ?').bind(code).first();
+  const now = nowIso();
+  if (!row) {
+    row = { code, secret_hash: h, user: null, name: 'Bark Stick ' + code, created: now, last_seen: now, session_id: null };
+    await env.DB.prepare('INSERT INTO sticks (code, secret_hash, user, name, created, last_seen, session_id) VALUES (?, ?, NULL, ?, ?, ?, NULL)')
+      .bind(code, h, row.name, now, now).run();
+  } else if (!safeEqual(h, row.secret_hash)) {
+    return { err: errRes('Wrong device key. Unlink this Stick on the website, then restart it.', 403) };
+  }
+  return { row };
+}
+
+async function stickOwner(env, row) {
+  if (!row.user) return null;
+  return await env.DB.prepare('SELECT email, name, role FROM users WHERE email = ? AND active = 1').bind(row.user).first();
+}
+
+async function handleStickDevice(req, env, url) {
+  if (req.method !== 'POST') return errRes('POST only', 405);
+  const a = await stickAuth(req, env, url);
+  if (a.err) return a.err;
+  const row = a.row;
+  const owner = await stickOwner(env, row);
+  const now = nowIso();
+
+  if (url.pathname === '/api/stick/hello') {
+    let sessionId = row.session_id || null;
+    if (owner) {
+      // Heartbeat: keep one Running listen session per Stick so the dashboard shows it online.
+      const ses = sessionId ? await env.DB.prepare('SELECT user, last_beat, status FROM listen_sessions WHERE id = ?').bind(sessionId).first() : null;
+      const fresh = ses && ses.user === owner.email && ses.status === 'Running' && Date.now() - Date.parse(ses.last_beat) < 20 * 60000;
+      if (fresh) {
+        await touchSession(env, owner, sessionId, false);
+      } else {
+        if (ses && ses.status === 'Running') await touchSession(env, { email: ses.user }, sessionId, true);
+        sessionId = (await startSession(env, owner, row.name)).sessionId;
+      }
+    }
+    await env.DB.prepare('UPDATE sticks SET last_seen = ?, session_id = ? WHERE code = ?').bind(now, sessionId, row.code).run();
+    return okRes({ code: row.code, linked: !!owner, name: row.name });
+  }
+
+  // ---- clip upload / end of recording
+  await env.DB.prepare('UPDATE sticks SET last_seen = ? WHERE code = ?').bind(now, row.code).run();
+  if (!owner) return errRes('Not linked yet. Type code ' + row.code + ' on the Bark Meter website.', 403);
+  const clip = String(url.searchParams.get('clip') || '');
+  if (!/^[\w-]{1,40}$/.test(clip)) return errRes('Bad clip id', 400);
+  const epId = 'E' + 'stick-' + row.code + '-' + clip;
+  const ep = await env.DB.prepare('SELECT start, end FROM episodes WHERE id = ?').bind(epId).first();
+
+  if (url.searchParams.get('end') === '1') {
+    if (!ep) return okRes('no episode');
+    const parts = Math.max(1, Math.min(100, parseInt(url.searchParams.get('parts'), 10) || 1));
+    const start = new Date(ep.start);
+    const recStart = start.getTime() + STICK_TRIGGER_SEC * 1000;
+    const end = new Date(Math.max(Date.parse(ep.end), recStart + parts * STICK_SEG_SEC * 1000));
+    const durMin = (end - start) / 60000;
+    const barkSec = Math.max(0, Number(url.searchParams.get('bark')) || 0) + STICK_TRIGGER_SEC;
+    const peak = Number(url.searchParams.get('peak'));
+    const sustainedMin = Number((await settingsFor(env, owner)).sustainedMinutes) || 5;
+    await env.DB.prepare(
+      `UPDATE episodes SET end = ?, duration_min = ?, bark_seconds = ?, density = ?, peak_db = ?, sustained = ?,
+         clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ?), updated = ?, dirty = 1 WHERE id = ?`
+    ).bind(end.toISOString(), round(durMin, 2), round(barkSec, 1), round(Math.min(100, barkSec / (durMin * 60) * 100), 1),
+      isNaN(peak) ? 0 : round(peak, 1), durMin >= sustainedMin ? 1 : 0, epId, Date.now(), epId).run();
+    return okRes('ended');
+  }
+
+  const part = parseInt(url.searchParams.get('part'), 10);
+  if (!(part >= 0 && part < 100)) return errRes('Bad part number', 400);
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  if (bytes.length < 44 || bytes.length > 2 * 1024 * 1024) return errRes('Bad clip size', 400);
+  if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'RIFF') return errRes('Not a WAV file', 400);
+
+  const nowMs = Date.now();
+  if (!ep) {
+    // The request finishes as the 10 s part ends; barking began STICK_TRIGGER_SEC before the recording.
+    const recStart = nowMs - (part + 1) * STICK_SEG_SEC * 1000;
+    await logEpisode(env, owner, {
+      id: epId, start: new Date(recStart - STICK_TRIGGER_SEC * 1000).toISOString(), end: new Date(nowMs).toISOString(),
+      barkSeconds: STICK_TRIGGER_SEC, peakConf: 0, avgConf: 0, peakDb: 0, sustained: false,
+      device: row.name, sessionId: row.session_id || ''
+    });
+  } else {
+    const start = Date.parse(ep.start);
+    const end = Math.max(Date.parse(ep.end), nowMs);
+    await env.DB.prepare('UPDATE episodes SET end = ?, duration_min = ?, updated = ?, dirty = 1 WHERE id = ?')
+      .bind(new Date(end).toISOString(), round((end - start) / 60000, 2), nowMs, epId).run();
+  }
+  const name = 'part-' + String(part).padStart(2, '0') + '.wav';
+  const key = `clips/${safeUser(owner.email)}/${epId}/${name}`;
+  await env.CLIPS.put(key, bytes, { httpMetadata: { contentType: 'audio/wav' } });
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO clips (key, user, episode_id, name, size, mime, created, in_r2) VALUES (?, ?, ?, ?, ?, 'audio/wav', ?, 1)
+       ON CONFLICT(key) DO UPDATE SET size = excluded.size, in_r2 = 1`
+    ).bind(key, owner.email, epId, name, bytes.length, nowIso()),
+    env.DB.prepare('UPDATE episodes SET clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ?) WHERE id = ?').bind(epId, epId)
+  ]);
+  return okRes('saved');
+}
+
+async function listSticks(env, me) {
+  const q = me.role === 'owner'
+    ? env.DB.prepare('SELECT code, user, name, created, last_seen FROM sticks WHERE user IS NOT NULL ORDER BY created')
+    : env.DB.prepare('SELECT code, user, name, created, last_seen FROM sticks WHERE user = ? ORDER BY created').bind(me.email);
+  return (await q.all()).results;
+}
+
+async function claimStick(env, me, b) {
+  const code = String(b.code || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+  if (code.length !== 6) return errRes('Enter the 6-character code shown on the Stick (letters A-F and numbers).');
+  const row = await env.DB.prepare('SELECT code, user FROM sticks WHERE code = ?').bind(code).first();
+  if (!row) return errRes('No Stick with that code has checked in yet. Make sure it is on Wi-Fi, then try again in a minute.');
+  if (row.user && row.user !== me.email) return errRes('That Stick is linked to another account.');
+  await env.DB.prepare('UPDATE sticks SET user = ? WHERE code = ?').bind(me.email, code).run();
+  return okRes({ code });
+}
+
+async function unlinkStick(env, me, b) {
+  const code = String(b.code || '').toUpperCase();
+  const row = await env.DB.prepare('SELECT user, session_id FROM sticks WHERE code = ?').bind(code).first();
+  if (!row || (row.user !== me.email && me.role !== 'owner')) return errRes('Not found.', 404);
+  if (row.session_id && row.user) await touchSession(env, { email: row.user }, row.session_id, true);
+  // Deleting the row lets the Stick register again (with its key) on its next check-in.
+  await env.DB.prepare('DELETE FROM sticks WHERE code = ?').bind(code).run();
+  return okRes(true);
+}
+
 /* ================================================================ Google sign-in */
 
 const GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -385,6 +536,9 @@ async function handleApi(req, env, ctx, url) {
 
   if (p === '/api/me') return okRes(me);
   if (p === '/api/device/code' && method === 'POST') return okRes(await newDeviceCode(env, me));
+  if (p === '/api/sticks' && method === 'GET') return okRes(await listSticks(env, me));
+  if (p === '/api/stick/claim' && method === 'POST') return claimStick(env, me, body);
+  if (p === '/api/stick/unlink' && method === 'POST') return unlinkStick(env, me, body);
   if (p === '/api/password' && method === 'POST') {
     // Signed-in users can set the password for email sign-in (the backup to Google).
     if (!/^[0-9a-f]{64}$/.test(String(body.pass || ''))) return errRes('Password problem. Reload the page and try again.');
