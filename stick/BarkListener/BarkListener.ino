@@ -62,6 +62,7 @@ Preferences prefs;
 String wifiSsid, wifiPass, devKey;
 char   devCode[7] = "------";
 volatile bool linked = false, keyError = false, everCheckedIn = false;
+volatile int  lastHelloCode = 0;
 
 // ---------- audio ----------
 constexpr uint32_t SAMPLE_RATE   = 8000;
@@ -70,8 +71,8 @@ constexpr size_t   BLOCK_BYTES   = BLOCK_SAMPLES * 2;
 constexpr int      SEG_BLOCKS    = 100;                 // 10 s per file
 constexpr uint32_t SEG_BYTES     = SEG_BLOCKS * BLOCK_BYTES;
 constexpr int      MAX_PARTS     = 30;                  // 30 x 10 s = 5 min
-constexpr int      POOL_MAX      = 60;                  // up to 6 s of buffer
-constexpr uint32_t KEEP_FREE_HEAP = 70000;              // leave room for HTTPS
+constexpr int      POOL_MAX      = 30;                  // up to 3 s of buffer
+constexpr uint32_t KEEP_FREE_HEAP = 130000;             // leave room for Wi-Fi + HTTPS
 
 // ---------- recording rules ----------
 constexpr uint32_t TRIGGER_MS    = 10000;  // 10 s of barking starts a recording
@@ -296,9 +297,15 @@ int finishPost(String* body = nullptr) {
 void sayHello() {
   lastHelloMs = millis();
   if (WiFi.status() != WL_CONNECTED) return;
-  if (!openPost("/api/stick/hello", "v=1", "text/plain", 0)) return;
+  if (!openPost("/api/stick/hello", "v=1", "text/plain", 0)) {
+    lastHelloCode = -2;
+    Serial.printf("Check-in: could not connect, free memory %u\n", (unsigned)ESP.getFreeHeap());
+    return;
+  }
   String body;
   int code = finishPost(&body);
+  lastHelloCode = code;
+  Serial.printf("Check-in: HTTP %d, free memory %u\n", code, (unsigned)ESP.getFreeHeap());
   if (code == 200) {
     everCheckedIn = true;
     keyError = false;
@@ -464,26 +471,29 @@ void drawGraph() {
 
 void drawInfo() {
   auto& d = M5.Display;
-  char l[8][28], line[24];
+  char l[6][28], line[24];
   bool wifi = WiFi.status() == WL_CONNECTED;
   snprintf(l[0], 28, "Code %s", devCode);
-  snprintf(l[1], 28, "%s", keyError ? "KEY ERROR-unlink" : !everCheckedIn ? "Cloud: checking" : linked ? "Linked" : "NOT LINKED yet");
+  if (keyError) snprintf(l[1], 28, "KEY ERROR-unlink");
+  else if (linked) snprintf(l[1], 28, "Linked");
+  else if (everCheckedIn) snprintf(l[1], 28, "NOT LINKED yet");
+  else if (lastHelloCode == -2) snprintf(l[1], 28, "Cloud: no connect");
+  else if (lastHelloCode != 0) snprintf(l[1], 28, "Cloud: error %d", lastHelloCode);
+  else snprintf(l[1], 28, "Cloud: checking");
   snprintf(l[2], 28, "WiFi %s", wifiText());
-  snprintf(l[3], 28, "%s", wifiSsid.c_str());
-  if (wifi) snprintf(l[4], 28, "IP %s", WiFi.localIP().toString().c_str());
-  else      snprintf(l[4], 28, "IP --");
-  if (wifi) snprintf(l[5], 28, "Signal %d dBm", (int)WiFi.RSSI());
-  else      snprintf(l[5], 28, "Signal --");
-  snprintf(l[6], 28, "Up %lu ok %lu fail", (unsigned long)upOk, (unsigned long)upFail);
-  snprintf(l[7], 28, "Battery %d%%", (int)M5.Power.getBatteryLevel());
-  for (int i = 0; i < 8; i++) {
+  if (wifi) snprintf(l[3], 28, "IP %s", WiFi.localIP().toString().c_str());
+  else      snprintf(l[3], 28, "%s", wifiSsid.c_str());
+  snprintf(l[4], 28, "Up %lu  Fail %lu", (unsigned long)upOk, (unsigned long)upFail);
+  if (wifi) snprintf(l[5], 28, "Sig %d  Bat %d%%", (int)WiFi.RSSI(), (int)M5.Power.getBatteryLevel());
+  else      snprintf(l[5], 28, "Battery %d%%", (int)M5.Power.getBatteryLevel());
+  for (int i = 0; i < 6; i++) {
     uint16_t c = TFT_WHITE;
     if (i == 0) c = TFT_CYAN;
     if (i == 1) c = keyError ? TFT_RED : linked ? TFT_GREEN : TFT_YELLOW;
     if (i == 2) c = wifi ? TFT_GREEN : TFT_RED;
     d.setTextColor(c, TFT_BLACK);
     snprintf(line, sizeof(line), "%-20s", l[i]);
-    d.setCursor(0, 2 + i * 17);
+    d.setCursor(0, 1 + i * 22);
     d.print(line);
   }
 }
@@ -678,9 +688,9 @@ void loadIdentity() {
   devKey   = prefs.getString("key", "");
   WiFi.setHostname(HOSTNAME);
   WiFi.mode(WIFI_STA);              // MAC is readable once Wi-Fi is set up
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
-  snprintf(devCode, sizeof(devCode), "%02X%02X%02X", mac[3], mac[4], mac[5]);
+  uint64_t mac = ESP.getEfuseMac();   // factory MAC, byte 0 in the low bits
+  snprintf(devCode, sizeof(devCode), "%02X%02X%02X",
+           (unsigned)((mac >> 24) & 0xFF), (unsigned)((mac >> 32) & 0xFF), (unsigned)((mac >> 40) & 0xFF));
   if (devKey.length() != 32) {      // first start: make and keep a random key
     char k[33];
     for (int i = 0; i < 16; i++) snprintf(k + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xFF));
