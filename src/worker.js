@@ -104,7 +104,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runSync(env));
+    ctx.waitUntil(mergeStaleStickParts(env).catch(() => {}).then(() => runSync(env)));
   }
 };
 
@@ -350,6 +350,7 @@ async function handleStickDevice(req, env, url) {
          clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ?), updated = ?, dirty = 1 WHERE id = ?`
     ).bind(end.toISOString(), round(durMin, 2), round(barkSec, 1), round(Math.min(100, barkSec / (durMin * 60) * 100), 1),
       isNaN(peak) ? 0 : round(peak, 1), durMin >= sustainedMin ? 1 : 0, epId, Date.now(), epId).run();
+    await mergeStickParts(env, epId);
     return okRes('ended');
   }
 
@@ -385,6 +386,63 @@ async function handleStickDevice(req, env, url) {
     env.DB.prepare('UPDATE episodes SET clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ?) WHERE id = ?').bind(epId, epId)
   ]);
   return okRes('saved');
+}
+
+// Joins an episode's 10 s part-NN.wav files into one recording.wav (missing parts become silence).
+// Part rows are kept with in_r2 = 0 so the Drive sync never brings them back.
+async function mergeStickParts(env, epId) {
+  const rows = (await env.DB.prepare(
+    `SELECT key, user, name FROM clips WHERE episode_id = ? AND in_r2 = 1 AND name LIKE 'part-%' ORDER BY name`
+  ).bind(epId).all()).results;
+  if (!rows.length) return false;
+  const user = rows[0].user;
+  const outKey = `clips/${safeUser(user)}/${epId}/recording.wav`;
+  const chunks = [];
+  let fmt = null;
+  const prev = await env.CLIPS.get(outKey);
+  if (prev) { const b = new Uint8Array(await prev.arrayBuffer()); fmt = b.slice(0, 44); chunks.push(b.subarray(44)); }
+  let expect = -1, segLen = 0;
+  for (const r of rows) {
+    const obj = await env.CLIPS.get(r.key);
+    if (!obj) continue;
+    const b = new Uint8Array(await obj.arrayBuffer());
+    if (b.length <= 44) continue;
+    if (!fmt) fmt = b.slice(0, 44);
+    const n = parseInt(r.name.slice(5, 7), 10);
+    segLen = segLen || (b.length - 44);
+    if (!prev && expect >= 0 && n > expect) for (let k = expect; k < n; k++) chunks.push(new Uint8Array(segLen));
+    chunks.push(b.subarray(44));
+    expect = n + 1;
+  }
+  if (!fmt) return false;
+  const dataLen = chunks.reduce((a, c) => a + c.length, 0);
+  const out = new Uint8Array(44 + dataLen);
+  out.set(fmt, 0);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(4, 36 + dataLen, true);
+  dv.setUint32(40, dataLen, true);
+  let off = 44;
+  chunks.forEach((c) => { out.set(c, off); off += c.length; });
+  await env.CLIPS.put(outKey, out, { httpMetadata: { contentType: 'audio/wav' } });
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO clips (key, user, episode_id, name, size, mime, created, in_r2) VALUES (?, ?, ?, 'recording.wav', ?, 'audio/wav', ?, 1)
+       ON CONFLICT(key) DO UPDATE SET size = excluded.size, in_r2 = 1, drive_id = NULL, tries = 0`
+    ).bind(outKey, user, epId, out.length, nowIso()),
+    ...rows.map((r) => env.DB.prepare('UPDATE clips SET in_r2 = 0 WHERE key = ?').bind(r.key)),
+    env.DB.prepare('UPDATE episodes SET clip_count = 1, updated = ?, dirty = 1 WHERE id = ?').bind(Date.now(), epId)
+  ]);
+  await env.CLIPS.delete(rows.map((r) => r.key));
+  return true;
+}
+
+// Backup for recordings whose "end" never arrived: merge parts once the episode is 10 min old.
+async function mergeStaleStickParts(env) {
+  const eps = (await env.DB.prepare(
+    `SELECT DISTINCT c.episode_id AS id FROM clips c JOIN episodes e ON e.id = c.episode_id
+     WHERE c.in_r2 = 1 AND c.name LIKE 'part-%' AND e.end < ? LIMIT 3`
+  ).bind(new Date(Date.now() - 10 * 60000).toISOString()).all()).results;
+  for (const e of eps) { try { await mergeStickParts(env, e.id); } catch (err) {} }
 }
 
 async function listSticks(env, me) {
@@ -953,7 +1011,7 @@ async function pullRows(env, ownerEmail, st) {
 // 3. Clips saved on Cloudflare (R2) → Google Drive.
 async function clipsUp(env, ownerEmail, st) {
   const rows = (await env.DB.prepare(
-    'SELECT * FROM clips WHERE drive_id IS NULL AND in_r2 = 1 AND tries < 6 ORDER BY created LIMIT ?'
+    `SELECT * FROM clips WHERE drive_id IS NULL AND in_r2 = 1 AND tries < 6 AND name NOT LIKE 'part-%' ORDER BY created LIMIT ?`
   ).bind(CLIPS_PER_RUN).all()).results;
   for (const c of rows) {
     try {
