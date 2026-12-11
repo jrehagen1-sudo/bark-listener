@@ -12,6 +12,10 @@
   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, with `https://app.barkmeter.com/auth/google/callback`
   as the client's redirect URI. Email and password sign-in stays as the owner's backup.
 
+- `stick/BarkListener/` — firmware for the Bark Stick (M5StickC Plus / Plus SE). Open it in Arduino IDE
+  (board M5StickCPlus, libraries M5Unified + M5GFX). Wi-Fi is set from a phone through the Stick's
+  "BarkStick-XXXXXX" hotspot; the 6-character code on its screen links it on the website.
+
 No keys or data live in this repository. The secret key is stored in the Apps Script project's
 properties, the Cloudflare secrets in the Worker settings, and the deploy credentials are encrypted
 GitHub Actions secrets.

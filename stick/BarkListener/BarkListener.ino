@@ -1,0 +1,779 @@
+/*
+  BarkListener  -  standalone bark listener for M5StickC Plus / Plus SE
+  -------------------------------------------------------------------
+  Board:      Tools > Board > M5Stack > M5StickCPlus
+  Libraries:  M5Unified + M5GFX (Library Manager)
+
+  What it does
+  - Listens all the time on the built-in mic (8 kHz, 16-bit mono).
+  - Screen: live level (dB), noise floor, trigger level, counters,
+    and a scrolling history graph (1 min / 10 min / 1 hr).
+  - Recording rules:
+      * starts after 10 s of barking
+      * while barking continues, each recording is max 5 minutes,
+        then a new recording starts right away
+      * stops after 30 s of quiet (rounded up to the next 10 s file)
+  - Audio is streamed to the cloud while recording, as 10-second WAV
+    files (the Stick has no room to store clips itself).
+
+  Setup (no code editing)
+  - First start: the Stick makes a Wi-Fi hotspot "BarkStick-XXXXXX".
+    Join it with a phone, pick your Wi-Fi, type the password, Save.
+  - The 6-character code XXXXXX (end of the Stick's MAC address) is shown
+    on the info screen. Type it on app.barkmeter.com > Bark Stick listeners.
+  - The Stick makes its own secret key on first start and keeps it.
+
+  Cloud (app.barkmeter.com, Authorization: Bearer <key>)
+    POST /api/stick/hello?code=XXXXXX            check-in (every 5 min)
+    POST /api/stick/clip?code=&clip=&part=N      one 10 s WAV per part
+    POST /api/stick/clip?code=&clip=&end=1&parts=&bark=&peak=
+
+  Buttons
+    Side / power button:  click = switch main screen <-> info screen
+                          hold side button 3 s = new Wi-Fi setup
+    Big M5 button (A):    click = history 1 MIN / 10 MIN / 1 HR
+                          hold  = screen off/on
+
+  PC view
+    On the same Wi-Fi, open  http://barklistener.local  in a browser
+    (or http://<IP shown on the info screen>).
+*/
+
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <esp_system.h>
+#include <time.h>
+#include <math.h>
+#include <string.h>
+
+// ====================== SETTINGS ======================
+const char* UPLOAD_HOST = "app.barkmeter.com";       // Bark Meter website
+const char* TZ_INFO     = "PST8PDT,M3.2.0,M11.1.0";  // Pacific time
+const char* HOSTNAME    = "barklistener";            // http://barklistener.local
+// Wi-Fi name/password, device code and key are NOT set here (see top).
+// ======================================================
+
+Preferences prefs;
+String wifiSsid, wifiPass, devKey;
+char   devCode[7] = "------";
+volatile bool linked = false, keyError = false, everCheckedIn = false;
+
+// ---------- audio ----------
+constexpr uint32_t SAMPLE_RATE   = 8000;
+constexpr size_t   BLOCK_SAMPLES = 800;                 // 100 ms
+constexpr size_t   BLOCK_BYTES   = BLOCK_SAMPLES * 2;
+constexpr int      SEG_BLOCKS    = 100;                 // 10 s per file
+constexpr uint32_t SEG_BYTES     = SEG_BLOCKS * BLOCK_BYTES;
+constexpr int      MAX_PARTS     = 30;                  // 30 x 10 s = 5 min
+constexpr int      POOL_MAX      = 60;                  // up to 6 s of buffer
+constexpr uint32_t KEEP_FREE_HEAP = 70000;              // leave room for HTTPS
+
+// ---------- recording rules ----------
+constexpr uint32_t TRIGGER_MS    = 10000;  // 10 s of barking starts a recording
+constexpr uint32_t GAP_MS        = 3000;   // pauses shorter than this = same barking
+constexpr uint32_t STOP_QUIET_MS = 30000;  // 30 s quiet stops it
+constexpr float    MIN_TRIGGER_DB = -50.0f; // never trigger below this level
+const float  SENS_DB[3]   = {10.0f, 15.0f, 20.0f};   // dB above noise floor
+const char*  SENS_NAME[3] = {"HIGH", "MED", "LOW"};
+
+// ---------- screen / history ----------
+constexpr int GX = 0, GY = 66, GW = 240, GH = 69;    // graph area
+const uint16_t PER_PX2[3]    = {5, 50, 300};          // half-blocks per pixel
+const char*    SCALE_NAME[3] = {"1 MIN", "10 MIN", "1 HR"};
+
+// ---------- shared state ----------
+struct Block {
+  int16_t  data[BLOCK_SAMPLES];
+  char     clipId[20];
+  uint32_t clipNo;
+  uint16_t part;
+  uint16_t idx;
+  bool     lastOfClip;
+  uint16_t barkSec;    // set on the last block: loud seconds in this recording
+  int16_t  peakDb;     // set on the last block: loudest 100 ms level
+};
+
+QueueHandle_t freeQ, dataQ;
+int poolCount = 0;
+
+volatile float    levelDb = -100, floorDb = -60, trigDb = -45;
+volatile bool     loudNow = false, barkActive = false, recording = false;
+volatile uint32_t runStartMs = 0, lastLoudMs = 0, recStartMs = 0;
+volatile uint32_t barks = 0, clipsDone = 0, blocksHeard = 0, droppedBlocks = 0;
+volatile uint32_t upOk = 0, upFail = 0;
+volatile int      lastHttp = 0, sensIdx = 1, scaleIdx = 0;
+volatile uint16_t curPart = 0;
+
+int8_t   hist[3][GW];
+uint8_t  hflag[3][GW];          // 1 = loud, 2 = recording
+uint16_t hhead[3] = {0, 0, 0};  // next write = oldest
+float    accMax[3]  = {-100, -100, -100};
+uint8_t  accFlag[3] = {0, 0, 0};
+uint16_t accCnt[3]  = {0, 0, 0};
+
+M5Canvas graph(&M5.Display);
+static const uint8_t ZEROS[BLOCK_BYTES] = {0};
+
+// ================= MIC TASK =================
+static uint32_t clipNo = 0;
+static char     clipId[20] = "";
+static int      blkInSeg = 0;
+static uint16_t part = 0;
+static bool     prevLoud = false;
+static uint32_t lastEdgeMs = 0;
+static uint32_t clipLoudBlocks = 0;
+static float    clipPeak = -100;
+
+void makeClipId(char* out, size_t n) {
+  time_t t = time(nullptr);
+  if (t > 1700000000) {
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    strftime(out, n, "%Y%m%d-%H%M%S", &tmv);
+  } else {
+    snprintf(out, n, "boot-%lu", (unsigned long)(millis() / 1000));
+  }
+}
+
+void startClip(uint32_t now) {
+  clipNo++;
+  part = 0;
+  blkInSeg = 0;
+  makeClipId(clipId, sizeof(clipId));
+  recStartMs = now;
+  clipLoudBlocks = 0;
+  clipPeak = -100;
+  recording = true;
+}
+
+void emitBlock(const int16_t* s, bool last) {
+  Block* b = nullptr;
+  TickType_t wait = last ? pdMS_TO_TICKS(150) : 0;
+  if (xQueueReceive(freeQ, &b, wait) != pdTRUE) { droppedBlocks++; return; }
+  memcpy(b->data, s, BLOCK_BYTES);
+  strcpy(b->clipId, clipId);
+  b->clipNo = clipNo;
+  b->part = part;
+  b->idx = blkInSeg;
+  b->lastOfClip = last;
+  b->barkSec = (uint16_t)(clipLoudBlocks / 10);
+  b->peakDb = (int16_t)lroundf(clipPeak);
+  xQueueSend(dataQ, &b, portMAX_DELAY);
+}
+
+void processBlock(const int16_t* s) {
+  // level in dB (full scale), DC removed
+  int32_t sum = 0;
+  for (size_t i = 0; i < BLOCK_SAMPLES; i++) sum += s[i];
+  float mean = (float)sum / BLOCK_SAMPLES;
+  double acc = 0;
+  for (size_t i = 0; i < BLOCK_SAMPLES; i++) { float d = s[i] - mean; acc += d * d; }
+  float rms = sqrtf((float)(acc / BLOCK_SAMPLES));
+  float db = 20.0f * log10f(rms / 32768.0f + 1e-6f);
+  levelDb = db;
+  blocksHeard++;
+
+  // noise floor: falls fast, rises slowly (0.2 dB/s)
+  float f = floorDb;
+  if (db < f) f += (db - f) * 0.3f; else f += 0.02f;
+  if (f > -25.0f) f = -25.0f;
+  floorDb = f;
+  float trig = f + SENS_DB[sensIdx];
+  if (trig < MIN_TRIGGER_DB) trig = MIN_TRIGGER_DB;
+  trigDb = trig;
+  bool loud = db > trig;
+  loudNow = loud;
+
+  uint32_t now = millis();
+  if (loud) {
+    if (!barkActive) { barkActive = true; runStartMs = now; }
+    if (!prevLoud && now - lastEdgeMs > 250) { barks++; lastEdgeMs = now; }
+    lastLoudMs = now;
+  } else if (barkActive && now - lastLoudMs > GAP_MS) {
+    barkActive = false;
+  }
+  prevLoud = loud;
+
+  if (!recording && barkActive && now - runStartMs >= TRIGGER_MS) startClip(now);
+
+  if (recording) {
+    if (loud) clipLoudBlocks++;
+    if (db > clipPeak) clipPeak = db;
+    bool clipEnd = false;
+    if (blkInSeg == SEG_BLOCKS - 1) {   // last block of a 10 s file
+      bool quiet = (now - lastLoudMs) >= STOP_QUIET_MS;
+      clipEnd = quiet || (part + 1 >= MAX_PARTS);
+    }
+    emitBlock(s, clipEnd);
+    if (++blkInSeg >= SEG_BLOCKS) { blkInSeg = 0; part++; }
+    curPart = part;
+    if (clipEnd) {
+      recording = false;
+      clipsDone++;
+      // hit 5 min while barking is still going: start the next one now
+      if (now - lastLoudMs < STOP_QUIET_MS) startClip(now);
+    }
+  }
+
+  // history graph buckets (peak level per pixel)
+  for (int k = 0; k < 3; k++) {
+    if (db > accMax[k]) accMax[k] = db;
+    accFlag[k] |= (loud ? 1 : 0) | (recording ? 2 : 0);
+    accCnt[k] += 2;
+    if (accCnt[k] >= PER_PX2[k]) {
+      float v = accMax[k];
+      if (v < -100) v = -100;
+      if (v > 0) v = 0;
+      hist[k][hhead[k]]  = (int8_t)lroundf(v);
+      hflag[k][hhead[k]] = accFlag[k];
+      hhead[k] = (hhead[k] + 1) % GW;
+      accMax[k] = -100; accFlag[k] = 0; accCnt[k] = 0;
+    }
+  }
+}
+
+void micTask(void*) {
+  static int16_t cap[3][BLOCK_SAMPLES];
+  int k = 0;
+  uint32_t n = 0;
+  for (;;) {
+    // record() queues this buffer; it waits while both queue slots are busy.
+    // When it returns, the buffer queued two calls ago is finished.
+    if (!M5.Mic.record(cap[k], BLOCK_SAMPLES, SAMPLE_RATE)) { vTaskDelay(1); continue; }
+    n++;
+    k = (k + 1) % 3;
+    if (n >= 3) processBlock(cap[k]);   // (k+1)%3 of the old k = the finished one
+  }
+}
+
+// ================= UPLOAD TASK =================
+WiFiClientSecure net;
+bool     segOpen = false, segGood = false;
+uint32_t segClip = 0;
+int      segPart = -1, segNext = 0;
+char     segClipId[20];
+uint32_t lastHelloMs = 0;
+
+bool openPost(const char* path, const char* query, const char* ctype, uint32_t len) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  net.setInsecure();   // skips certificate check (simple; see notes)
+  if (!net.connect(UPLOAD_HOST, 443)) return false;
+  net.printf("POST %s?code=%s&%s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
+             "Content-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+             path, devCode, query, UPLOAD_HOST, devKey.c_str(), ctype, (unsigned long)len);
+  return true;
+}
+
+// Reads the reply: returns the HTTP status (-1 = no reply); body (first 600 chars) into *body.
+int finishPost(String* body = nullptr) {
+  uint32_t t0 = millis();
+  while (net.connected() && !net.available() && millis() - t0 < 10000) delay(10);
+  int code = -1;
+  if (net.available()) {
+    String line = net.readStringUntil('\n');   // "HTTP/1.1 200 OK"
+    int sp = line.indexOf(' ');
+    if (sp > 0) code = line.substring(sp + 1).toInt();
+    if (body) {
+      while (net.connected() || net.available()) {      // skip headers
+        String h = net.readStringUntil('\n');
+        if (h == "\r" || h.length() == 0) break;
+      }
+      t0 = millis();
+      while ((net.connected() || net.available()) && body->length() < 600 && millis() - t0 < 5000) {
+        if (net.available()) *body += (char)net.read(); else delay(5);
+      }
+    }
+  }
+  net.stop();
+  return code;
+}
+
+void sayHello() {
+  lastHelloMs = millis();
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!openPost("/api/stick/hello", "v=1", "text/plain", 0)) return;
+  String body;
+  int code = finishPost(&body);
+  if (code == 200) {
+    everCheckedIn = true;
+    keyError = false;
+    linked = body.indexOf("\"linked\":true") >= 0;
+  } else if (code == 403) {
+    keyError = true;
+    linked = false;
+  }
+}
+
+void sendBytes(const uint8_t* p, size_t n) {
+  if (!segGood) return;
+  if (net.write(p, n) != n) segGood = false;
+}
+
+void wavHeader(uint8_t* h, uint32_t dataBytes) {
+  auto w32 = [&](int o, uint32_t v) { h[o] = v; h[o+1] = v >> 8; h[o+2] = v >> 16; h[o+3] = v >> 24; };
+  auto w16 = [&](int o, uint16_t v) { h[o] = v; h[o+1] = v >> 8; };
+  memcpy(h, "RIFF", 4);  w32(4, 36 + dataBytes);
+  memcpy(h + 8, "WAVEfmt ", 8);
+  w32(16, 16); w16(20, 1); w16(22, 1);
+  w32(24, SAMPLE_RATE); w32(28, SAMPLE_RATE * 2);
+  w16(32, 2); w16(34, 16);
+  memcpy(h + 36, "data", 4); w32(40, dataBytes);
+}
+
+void beginSegment(const Block* b) {
+  segClip = b->clipNo;
+  segPart = b->part;
+  segNext = 0;
+  strcpy(segClipId, b->clipId);
+  char q[96];
+  snprintf(q, sizeof(q), "clip=%s&part=%u", segClipId, (unsigned)segPart);
+  // Not linked yet: the website would refuse it, so don't send (audio is dropped).
+  segGood = linked && openPost("/api/stick/clip", q, "audio/wav", 44 + SEG_BYTES);
+  segOpen = true;
+  uint8_t h[44];
+  wavHeader(h, SEG_BYTES);
+  sendBytes(h, 44);
+}
+
+void endSegment(bool lastOfClip, uint16_t barkSec, int16_t peakDb) {
+  while (segNext < SEG_BLOCKS) { sendBytes(ZEROS, BLOCK_BYTES); segNext++; }
+  int code = -1;
+  if (segGood) code = finishPost(); else net.stop();
+  lastHttp = code;
+  if (code >= 200 && code < 300) upOk++; else if (linked) upFail++;
+  if (code == 403) sayHello();          // unlinked or key problem: refresh status
+  segOpen = false;
+  if (lastOfClip && linked) {
+    char q[128];
+    snprintf(q, sizeof(q), "clip=%s&end=1&parts=%u&bark=%u&peak=%d",
+             segClipId, (unsigned)(segPart + 1), (unsigned)barkSec, (int)peakDb);
+    if (openPost("/api/stick/clip", q, "text/plain", 0)) finishPost();
+  }
+}
+
+void uploadTask(void*) {
+  Block* b;
+  for (;;) {
+    // Check in every 5 min (every 20 s until linked), between files.
+    uint32_t every = linked ? 300000 : 20000;
+    if (!segOpen && (lastHelloMs == 0 || millis() - lastHelloMs > every)) sayHello();
+    if (xQueueReceive(dataQ, &b, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
+    if (segOpen && (b->clipNo != segClip || b->part != segPart)) endSegment(false, 0, 0);
+    if (!segOpen) beginSegment(b);
+    while (segNext < b->idx) { sendBytes(ZEROS, BLOCK_BYTES); segNext++; }  // fill dropped audio
+    if (b->idx == segNext) { sendBytes((const uint8_t*)b->data, BLOCK_BYTES); segNext++; }
+    bool last = b->lastOfClip;
+    uint16_t bs = b->barkSec;
+    int16_t pk = b->peakDb;
+    xQueueSend(freeQ, &b, 0);
+    if (segNext >= SEG_BLOCKS) endSegment(last, bs, pk);
+  }
+}
+
+// ================= SCREEN =================
+bool screenOn = true;
+int  screenMode = 0;        // 0 = main, 1 = info
+bool needClear = true;
+
+int dbToY(float db) {
+  if (db > -10) db = -10;
+  if (db < -90) db = -90;
+  return (int)((-10.0f - db) / 80.0f * (GH - 1));
+}
+
+const char* statusWord(uint16_t* color, uint32_t* secs) {
+  uint32_t now = millis();
+  if (recording)  { *color = TFT_RED;    *secs = (now - recStartMs) / 1000; return "RECORDING"; }
+  if (barkActive) { *color = TFT_YELLOW; *secs = (now - runStartMs) / 1000; return "BARKING"; }
+  *color = TFT_GREEN; *secs = 0; return "LISTENING";
+}
+
+const char* wifiText() {
+  switch (WiFi.status()) {
+    case WL_CONNECTED:      return "CONNECTED";
+    case WL_NO_SSID_AVAIL:  return "NOT FOUND";
+    case WL_CONNECT_FAILED: return "BAD PASSWORD";
+    case WL_CONNECTION_LOST:return "LOST";
+    default:                return "CONNECTING";
+  }
+}
+
+void drawMain() {
+  auto& d = M5.Display;
+  // title + status dot (green = ok, orange = uploads failing, red = no Wi-Fi)
+  d.setTextSize(2);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  char title[20];
+  if (keyError) { d.setTextColor(TFT_RED, TFT_BLACK); snprintf(title, sizeof(title), "%-15s", "KEY ERROR"); }
+  else if (everCheckedIn && !linked) { d.setTextColor(TFT_YELLOW, TFT_BLACK); snprintf(title, sizeof(title), "LINK %-10s", devCode); }
+  else snprintf(title, sizeof(title), "%-15s", "BARK MONITOR");
+  d.setCursor(0, 2); d.print(title);
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  uint16_t dot = !wifi ? TFT_RED : (lastHttp != 0 && (lastHttp < 200 || lastHttp > 299)) ? TFT_ORANGE : TFT_GREEN;
+  d.fillCircle(230, 9, 6, dot);
+
+  // big status
+  uint16_t c; uint32_t secs;
+  const char* w = statusWord(&c, &secs);
+  char buf[24], line[24];
+  if (recording) snprintf(buf, sizeof(buf), "REC %lu:%02lu", (unsigned long)(secs / 60), (unsigned long)(secs % 60));
+  else if (barkActive) snprintf(buf, sizeof(buf), "BARKING %lus", (unsigned long)secs);
+  else snprintf(buf, sizeof(buf), "%s", w);
+  snprintf(line, sizeof(line), "%-13s", buf);
+  d.setTextSize(3);
+  d.setTextColor(c, TFT_BLACK);
+  d.setCursor(0, 24); d.print(line);
+
+  // live level bar (moves = it's listening)
+  int lw = (int)((levelDb + 90.0f) / 80.0f * 240.0f);
+  if (lw < 0) lw = 0;
+  if (lw > 240) lw = 240;
+  int tx = (int)((trigDb + 90.0f) / 80.0f * 240.0f);
+  d.fillRect(0, 54, lw, 7, loudNow ? TFT_ORANGE : TFT_CYAN);
+  d.fillRect(lw, 54, 240 - lw, 7, 0x18E3);
+  if (tx > 0 && tx < 240) d.drawFastVLine(tx, 52, 11, TFT_YELLOW);
+}
+
+void drawGraph() {
+  int s = scaleIdx;
+  graph.fillSprite(TFT_BLACK);
+  const int grid[3] = {-30, -50, -70};
+  for (int i = 0; i < 3; i++) graph.drawFastHLine(0, dbToY(grid[i]), GW, 0x2104);
+  for (int i = 0; i < GW; i++) {
+    int idx = (hhead[s] + i) % GW;
+    int8_t v = hist[s][idx];
+    if (v <= -100) continue;
+    int y = dbToY(v);
+    uint8_t fl = hflag[s][idx];
+    uint16_t c = (fl & 2) ? TFT_RED : (fl & 1) ? TFT_ORANGE : TFT_GREEN;
+    graph.drawFastVLine(i, y, GH - y, c);
+  }
+  int ty = dbToY(trigDb);
+  for (int x = 0; x < GW; x += 6) graph.drawFastHLine(x, ty, 3, TFT_YELLOW);
+  graph.setTextSize(1);
+  graph.setTextColor(TFT_DARKGREY);
+  graph.setCursor(2, 2);
+  graph.print(SCALE_NAME[s]);
+  graph.pushSprite(GX, GY);
+}
+
+void drawInfo() {
+  auto& d = M5.Display;
+  char l[8][28], line[24];
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  snprintf(l[0], 28, "Code %s", devCode);
+  snprintf(l[1], 28, "%s", keyError ? "KEY ERROR-unlink" : !everCheckedIn ? "Cloud: checking" : linked ? "Linked" : "NOT LINKED yet");
+  snprintf(l[2], 28, "WiFi %s", wifiText());
+  snprintf(l[3], 28, "%s", wifiSsid.c_str());
+  if (wifi) snprintf(l[4], 28, "IP %s", WiFi.localIP().toString().c_str());
+  else      snprintf(l[4], 28, "IP --");
+  if (wifi) snprintf(l[5], 28, "Signal %d dBm", (int)WiFi.RSSI());
+  else      snprintf(l[5], 28, "Signal --");
+  snprintf(l[6], 28, "Up %lu ok %lu fail", (unsigned long)upOk, (unsigned long)upFail);
+  snprintf(l[7], 28, "Battery %d%%", (int)M5.Power.getBatteryLevel());
+  for (int i = 0; i < 8; i++) {
+    uint16_t c = TFT_WHITE;
+    if (i == 0) c = TFT_CYAN;
+    if (i == 1) c = keyError ? TFT_RED : linked ? TFT_GREEN : TFT_YELLOW;
+    if (i == 2) c = wifi ? TFT_GREEN : TFT_RED;
+    d.setTextColor(c, TFT_BLACK);
+    snprintf(line, sizeof(line), "%-20s", l[i]);
+    d.setCursor(0, 2 + i * 17);
+    d.print(line);
+  }
+}
+
+// ================= WEB PAGE (PC view) =================
+WebServer server(80);
+bool netStarted = false;
+
+const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Bark Monitor</title>
+<style>
+body{background:#000;color:#fff;font-family:Arial,sans-serif;margin:0;padding:16px}
+.box{max-width:760px;margin:auto}
+h1{font-size:22px;margin:0 0 8px;display:flex;justify-content:space-between;align-items:center}
+#dot{width:14px;height:14px;border-radius:50%;background:#555;display:inline-block}
+#st{font-size:44px;font-weight:bold;margin:6px 0}
+#bar{height:12px;background:#222;position:relative;margin-bottom:10px}
+#lvl{height:100%;width:0;background:#0cf}
+#trg{position:absolute;top:-3px;width:2px;height:18px;background:#ff0}
+canvas{width:100%;height:220px;background:#000;border:1px solid #222;display:block}
+.btns{margin:10px 0}
+button{background:#222;color:#fff;border:1px solid #444;padding:6px 12px;margin-right:6px;cursor:pointer}
+button.on{background:#0a5;border-color:#0a5}
+#info{color:#888;font-size:13px}
+</style></head><body><div class="box">
+<h1>BARK MONITOR <span id="dot"></span></h1>
+<div id="st">...</div>
+<div id="bar"><div id="lvl"></div><div id="trg"></div></div>
+<canvas id="g" width="960" height="220"></canvas>
+<div class="btns"><button data-s="0" class="on">1 MIN</button><button data-s="1">10 MIN</button><button data-s="2">1 HR</button></div>
+<div id="info"></div>
+</div><script>
+let sc=0;const g=document.getElementById('g'),x=g.getContext('2d');
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>{sc=+b.dataset.s;
+document.querySelectorAll('button').forEach(o=>o.classList.toggle('on',o===b));});
+const Y=d=>{d=Math.max(-90,Math.min(-10,d));return(-10-d)/80*(g.height-1)};
+const P=d=>Math.max(0,Math.min(100,(d+90)/80*100));
+async function tick(){try{const r=await fetch('/status?s='+sc);const j=await r.json();
+const st=document.getElementById('st');
+if(j.st=='RECORDING'){st.textContent='REC '+Math.floor(j.t/60)+':'+String(j.t%60).padStart(2,'0');st.style.color='#f33';}
+else if(j.st=='BARKING'){st.textContent='BARKING '+j.t+'s';st.style.color='#ff0';}
+else{st.textContent='LISTENING';st.style.color='#0f0';}
+document.getElementById('lvl').style.width=P(j.lvl)+'%';
+document.getElementById('lvl').style.background=j.lvl>j.trig?'#f90':'#0cf';
+document.getElementById('trg').style.left=P(j.trig)+'%';
+document.getElementById('dot').style.background=j.fail_now?'#f90':'#0f0';
+x.fillStyle='#000';x.fillRect(0,0,g.width,g.height);
+x.fillStyle='#222';[-30,-50,-70].forEach(d=>x.fillRect(0,Y(d),g.width,1));
+const n=j.h.length,w=g.width/n;
+j.h.forEach((c,i)=>{const v=Math.floor(c/4)-100,f=c%4;if(v<=-100)return;
+x.fillStyle=f&2?'#f33':f&1?'#f90':'#0c0';const y=Y(v);x.fillRect(i*w,y,Math.ceil(w),g.height-y);});
+x.fillStyle='#ff0';const ty=Y(j.trig);for(let i=0;i<g.width;i+=18)x.fillRect(i,ty,9,2);
+document.getElementById('info').textContent='Code '+j.code+(j.linked?' (linked)':' (NOT linked)')+' | Barks '+j.barks+' | Clips '+j.clips+' | Uploads '+j.up+' ok, '+j.fail+' failed | Signal '+j.rssi+' dBm | IP '+j.ip;
+}catch(e){document.getElementById('dot').style.background='#f33';}}
+setInterval(tick,500);tick();
+</script></body></html>)HTML";
+
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+void handleStatus() {
+  int s = scaleIdx;
+  if (server.hasArg("s")) { s = server.arg("s").toInt(); if (s < 0 || s > 2) s = 0; }
+  static char js[2600];
+  uint16_t c; uint32_t secs;
+  const char* w = statusWord(&c, &secs);
+  bool failNow = lastHttp != 0 && (lastHttp < 200 || lastHttp > 299);
+  int n = snprintf(js, sizeof(js),
+    "{\"st\":\"%s\",\"t\":%lu,\"lvl\":%d,\"trig\":%d,\"barks\":%lu,\"clips\":%lu,"
+    "\"up\":%lu,\"fail\":%lu,\"fail_now\":%d,\"rssi\":%d,\"ip\":\"%s\",\"code\":\"%s\",\"linked\":%d,\"h\":[",
+    w, (unsigned long)secs, (int)lroundf(levelDb), (int)lroundf(trigDb),
+    (unsigned long)barks, (unsigned long)clipsDone, (unsigned long)upOk,
+    (unsigned long)upFail, failNow ? 1 : 0, (int)WiFi.RSSI(),
+    WiFi.localIP().toString().c_str(), devCode, linked ? 1 : 0);
+  for (int i = 0; i < GW && n < (int)sizeof(js) - 8; i++) {
+    int idx = (hhead[s] + i) % GW;
+    int code = (hist[s][idx] + 100) * 4 + (hflag[s][idx] & 3);
+    n += snprintf(js + n, sizeof(js) - n, i ? ",%d" : "%d", code);
+  }
+  snprintf(js + n, sizeof(js) - n, "]}");
+  server.send(200, "application/json", js);
+}
+
+void startNetServices() {
+  MDNS.begin(HOSTNAME);
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.begin();
+  MDNS.addService("http", "tcp", 80);
+  Serial.printf("Wi-Fi connected. Open http://%s.local or http://%s\n",
+                HOSTNAME, WiFi.localIP().toString().c_str());
+  netStarted = true;
+}
+
+// ================= WI-FI SETUP HOTSPOT =================
+DNSServer dns;
+String    setupOptions;
+
+String htmlEsc(const String& in) {
+  String o;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;";
+    else if (c == '"') o += "&quot;"; else o += c;
+  }
+  return o;
+}
+
+void setupScreen() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  d.setTextSize(2);
+  const char* lines[8] = {"WI-FI SETUP", "On your phone, join", "this Wi-Fi network:", "", "A page will open.", "If not, browse to", "192.168.4.1", ""};
+  char ap[24], code[24];
+  snprintf(ap, sizeof(ap), "BarkStick-%s", devCode);
+  snprintf(code, sizeof(code), "Code %s", devCode);
+  lines[3] = ap; lines[7] = code;
+  for (int i = 0; i < 8; i++) {
+    d.setTextColor(i == 0 ? TFT_GREEN : i == 3 ? TFT_YELLOW : i == 7 ? TFT_CYAN : TFT_WHITE, TFT_BLACK);
+    d.setCursor(0, 2 + i * 17);
+    d.print(lines[i]);
+  }
+}
+
+void handleSetupPage() {
+  String pg = F("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>Bark Stick Wi-Fi</title><style>body{font-family:Arial,sans-serif;background:#111;color:#eee;padding:18px;max-width:420px;margin:auto}"
+    "select,input,button{width:100%;font-size:17px;padding:10px;margin:6px 0 14px;box-sizing:border-box;border-radius:8px;border:1px solid #444;background:#222;color:#eee}"
+    "button{background:#2a2;border:0;font-weight:bold}</style></head><body><h2>Bark Stick Wi-Fi</h2>"
+    "<form method='POST' action='/save'><label>Your Wi-Fi network</label><select name='ssid'>");
+  pg += setupOptions;
+  pg += F("<option value=''>Other (type below)</option></select>"
+    "<label>Other network name (only if not in the list)</label><input name='ssid2' autocomplete='off'>"
+    "<label>Wi-Fi password</label><input name='pass' type='password'>"
+    "<button type='submit'>Save and connect</button></form>"
+    "<p style='color:#999;font-size:14px'>2.4 GHz networks only. The Stick restarts after saving.</p></body></html>");
+  server.send(200, "text/html", pg);
+}
+
+void handleSetupSave() {
+  String ssid = server.arg("ssid2");
+  ssid.trim();
+  if (ssid.length() == 0) ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  if (ssid.length() == 0) { server.send(200, "text/html", "<p>Pick or type a network name. <a href='/'>Back</a></p>"); return; }
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  server.send(200, "text/html", "<!DOCTYPE html><html><body style='font-family:Arial;background:#111;color:#eee;padding:20px'>"
+    "<h2>Saved</h2><p>The Stick is restarting and joining <b>" + htmlEsc(ssid) + "</b>.<br>"
+    "You can reconnect your phone to your normal Wi-Fi.</p></body></html>");
+  delay(1500);
+  ESP.restart();
+}
+
+void runWifiSetup() {      // never returns (restarts after saving)
+  WiFi.mode(WIFI_AP_STA);
+  int n = WiFi.scanNetworks();
+  setupOptions = "";
+  for (int i = 0; i < n; i++) {
+    String name = WiFi.SSID(i);
+    if (name.length() == 0) continue;
+    bool dup = false;
+    for (int k = 0; k < i; k++) if (WiFi.SSID(k) == name) { dup = true; break; }
+    if (dup) continue;
+    String e = htmlEsc(name);
+    setupOptions += "<option value=\"" + e + "\">" + e + "</option>";
+  }
+  char ap[24];
+  snprintf(ap, sizeof(ap), "BarkStick-%s", devCode);
+  WiFi.softAP(ap);
+  delay(300);
+  dns.start(53, "*", WiFi.softAPIP());
+  server.on("/", HTTP_GET, handleSetupPage);
+  server.on("/save", HTTP_POST, handleSetupSave);
+  server.onNotFound([]() {     // phones check a "captive portal" page: send them to the form
+    server.sendHeader("Location", "http://192.168.4.1/", true);
+    server.send(302, "text/plain", "");
+  });
+  server.begin();
+  setupScreen();
+  for (;;) {
+    dns.processNextRequest();
+    server.handleClient();
+    delay(2);
+  }
+}
+
+// ================= SETUP / LOOP =================
+void loadIdentity() {
+  prefs.begin("bark", false);
+  wifiSsid = prefs.getString("ssid", "");
+  wifiPass = prefs.getString("pass", "");
+  devKey   = prefs.getString("key", "");
+  WiFi.setHostname(HOSTNAME);
+  WiFi.mode(WIFI_STA);              // MAC is readable once Wi-Fi is set up
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(devCode, sizeof(devCode), "%02X%02X%02X", mac[3], mac[4], mac[5]);
+  if (devKey.length() != 32) {      // first start: make and keep a random key
+    char k[33];
+    for (int i = 0; i < 16; i++) snprintf(k + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xFF));
+    devKey = k;
+    prefs.putString("key", devKey);
+  }
+}
+
+void setup() {
+  auto cfg = M5.config();
+  cfg.fallback_board = m5::board_t::board_M5StickCPlus;
+  M5.begin(cfg);
+  Serial.begin(115200);
+  M5.Display.setRotation(1);
+  M5.Display.setTextWrap(false);
+  M5.Display.setBrightness(96);
+  M5.Display.fillScreen(TFT_BLACK);
+
+  loadIdentity();
+  Serial.printf("Bark Stick code %s\n", devCode);
+  if (wifiSsid.length() == 0) runWifiSetup();
+
+  for (int k = 0; k < 3; k++) for (int i = 0; i < GW; i++) { hist[k][i] = -100; hflag[k][i] = 0; }
+  graph.setColorDepth(8);
+  graph.createSprite(GW, GH);
+
+  // mic
+  M5.Speaker.end();
+  auto mc = M5.Mic.config();
+  mc.sample_rate = SAMPLE_RATE;
+  M5.Mic.config(mc);
+  M5.Mic.begin();
+
+  // audio buffer pool (as much as memory allows, up to POOL_MAX)
+  freeQ = xQueueCreate(POOL_MAX, sizeof(Block*));
+  dataQ = xQueueCreate(POOL_MAX, sizeof(Block*));
+  while (poolCount < POOL_MAX && ESP.getFreeHeap() > KEEP_FREE_HEAP + sizeof(Block)) {
+    Block* b = (Block*)malloc(sizeof(Block));
+    if (!b) break;
+    xQueueSend(freeQ, &b, 0);
+    poolCount++;
+  }
+
+  // wifi + clock
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov");
+  Serial.printf("Connecting to Wi-Fi \"%s\"...\n", wifiSsid.c_str());
+
+  xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 3, nullptr, 1);
+  xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 1, nullptr, 0);
+}
+
+void loop() {
+  M5.update();
+
+  // hold the side button 3 s: forget Wi-Fi and restart into setup
+  if (M5.BtnB.pressedFor(3000)) {
+    prefs.remove("ssid");
+    prefs.remove("pass");
+    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+    M5.Display.setCursor(0, 50);
+    M5.Display.print("Wi-Fi setup...");
+    delay(800);
+    ESP.restart();
+  }
+  if (M5.BtnB.wasClicked() || M5.BtnPWR.wasClicked()) {
+    screenMode = 1 - screenMode;
+    needClear = true;
+  }
+  if (M5.BtnA.wasHold()) {
+    screenOn = !screenOn;
+    if (screenOn) { M5.Display.wakeup(); M5.Display.setBrightness(96); needClear = true; }
+    else { M5.Display.setBrightness(0); M5.Display.sleep(); }
+  } else if (M5.BtnA.wasClicked()) {
+    scaleIdx = (scaleIdx + 1) % 3;
+  }
+
+  // network services once Wi-Fi is up; report Wi-Fi changes on Serial
+  static int lastWifi = -1;
+  int ws = WiFi.status();
+  if (ws != lastWifi) { Serial.printf("Wi-Fi: %s\n", wifiText()); lastWifi = ws; }
+  if (ws == WL_CONNECTED && !netStarted) startNetServices();
+  if (netStarted) server.handleClient();
+
+  static uint32_t lastDraw = 0;
+  if (screenOn && millis() - lastDraw >= 200) {
+    lastDraw = millis();
+    if (needClear) { M5.Display.fillScreen(TFT_BLACK); needClear = false; }
+    if (screenMode == 0) { drawMain(); drawGraph(); }
+    else drawInfo();
+  }
+  delay(5);
+}
