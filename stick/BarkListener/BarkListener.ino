@@ -29,10 +29,13 @@
     POST /api/stick/clip?code=&clip=&end=1&parts=&bark=&peak=
 
   Buttons
-    Side / power button:  click = switch main screen <-> info screen
+    Side / power button:  click = next page: Main > Info > Sensitivity > Screen
                           hold side button 3 s = new Wi-Fi setup
-    Big M5 button (A):    click = history 1 MIN / 10 MIN / 1 HR
+    Big M5 button (A):    click = Main: history 1 MIN / 10 MIN / 1 HR
+                                  Sensitivity / Screen pages: change setting
                           hold  = screen off/on
+    The screen turns off after the "Screen" timeout; any button wakes it.
+    Sensitivity and screen timeout can also be set from the PC page.
 
   PC view
     On the same Wi-Fi, open  http://barklistener.local  in a browser
@@ -384,8 +387,15 @@ void uploadTask(void*) {
 
 // ================= SCREEN =================
 bool screenOn = true;
-int  screenMode = 0;        // 0 = main, 1 = info
+int  screenMode = 0;        // 0 = main, 1 = info, 2 = sensitivity, 3 = screen timeout
+constexpr int PAGES = 4;
 bool needClear = true;
+const uint16_t TIMEOUT_SEC[5]  = {0, 30, 60, 300, 900};
+const char*    TIMEOUT_NAME[5] = {"Never", "30 sec", "1 min", "5 min", "15 min"};
+volatile int   timeoutIdx = 2;
+uint32_t lastActivityMs = 0;
+String   lineCache[5];
+uint16_t colorCache[5];
 
 int dbToY(float db) {
   if (db > -10) db = -10;
@@ -410,9 +420,55 @@ const char* wifiText() {
   }
 }
 
+// One status for Wi-Fi + website: "Online" means both are working.
+String onlineText(uint16_t* c) {
+  if (WiFi.status() != WL_CONNECTED) { *c = TFT_RED; return String("WiFi ") + wifiText(); }
+  if (keyError)       { *c = TFT_RED;    return "Key error"; }
+  if (!everCheckedIn) { *c = TFT_YELLOW; return lastHelloCode == -2 ? "Cloud: no connect" : lastHelloCode ? "Cloud error " + String(lastHelloCode) : "Connecting..."; }
+  if (!linked)        { *c = TFT_YELLOW; return "Not linked yet"; }
+  if (lastHttp != 0 && (lastHttp < 200 || lastHttp > 299)) { *c = TFT_ORANGE; return "Upload problem"; }
+  *c = TFT_GREEN; return "Online";
+}
+
+int wifiBars() {
+  if (WiFi.status() != WL_CONNECTED) return 0;
+  int r = WiFi.RSSI();
+  return r >= -55 ? 4 : r >= -65 ? 3 : r >= -75 ? 2 : r >= -85 ? 1 : 0;
+}
+
+void drawBars(int x, int y) {          // 4-bar signal icon, 26 x 16
+  uint16_t c; onlineText(&c);
+  int n = wifiBars();
+  for (int i = 0; i < 4; i++) {
+    int h = 4 + i * 4;
+    M5.Display.fillRect(x + i * 7, y + 16 - h, 5, h, i < n ? c : 0x39E7);
+  }
+  if (WiFi.status() != WL_CONNECTED) {   // red X when offline
+    M5.Display.drawLine(x, y, x + 25, y + 16, TFT_RED);
+    M5.Display.drawLine(x, y + 16, x + 25, y, TFT_RED);
+  }
+}
+
+// Draws one line of a text page (5 lines, 27 px each); only redraws when it changes.
+void pageLine(int i, const String& text, uint16_t color, int rightPad = 0) {
+  if (lineCache[i] == text && colorCache[i] == color) return;
+  lineCache[i] = text; colorCache[i] = color;
+  auto& d = M5.Display;
+  int y = i * 27;
+  d.fillRect(0, y, 240 - rightPad, 27, TFT_BLACK);
+  d.setFont(&fonts::FreeSansBold12pt7b);
+  if (d.textWidth(text) > 236 - rightPad) d.setFont(&fonts::FreeSansBold9pt7b);
+  d.setTextColor(color);
+  d.setTextDatum(middle_left);
+  d.drawString(text, 2, y + 14);
+  d.setFont(&fonts::Font0);
+  d.setTextDatum(top_left);
+}
+
+void clearPageCache() { for (int i = 0; i < 5; i++) { lineCache[i] = "\x01"; colorCache[i] = 0; } }
+
 void drawMain() {
   auto& d = M5.Display;
-  // title + status dot (green = ok, orange = uploads failing, red = no Wi-Fi)
   d.setTextSize(2);
   d.setTextColor(TFT_WHITE, TFT_BLACK);
   char title[20];
@@ -420,9 +476,8 @@ void drawMain() {
   else if (everCheckedIn && !linked) { d.setTextColor(TFT_YELLOW, TFT_BLACK); snprintf(title, sizeof(title), "LINK %-10s", devCode); }
   else snprintf(title, sizeof(title), "%-15s", "BARK MONITOR");
   d.setCursor(0, 2); d.print(title);
-  bool wifi = WiFi.status() == WL_CONNECTED;
-  uint16_t dot = !wifi ? TFT_RED : (lastHttp != 0 && (lastHttp < 200 || lastHttp > 299)) ? TFT_ORANGE : TFT_GREEN;
-  d.fillCircle(230, 9, 6, dot);
+  d.fillRect(210, 0, 30, 18, TFT_BLACK);
+  drawBars(212, 1);
 
   // big status
   uint16_t c; uint32_t secs;
@@ -470,32 +525,36 @@ void drawGraph() {
 }
 
 void drawInfo() {
-  auto& d = M5.Display;
-  char l[6][28], line[24];
   bool wifi = WiFi.status() == WL_CONNECTED;
-  snprintf(l[0], 28, "Code %s", devCode);
-  if (keyError) snprintf(l[1], 28, "KEY ERROR-unlink");
-  else if (linked) snprintf(l[1], 28, "Linked");
-  else if (everCheckedIn) snprintf(l[1], 28, "NOT LINKED yet");
-  else if (lastHelloCode == -2) snprintf(l[1], 28, "Cloud: no connect");
-  else if (lastHelloCode != 0) snprintf(l[1], 28, "Cloud: error %d", lastHelloCode);
-  else snprintf(l[1], 28, "Cloud: checking");
-  snprintf(l[2], 28, "WiFi %s", wifiText());
-  if (wifi) snprintf(l[3], 28, "IP %s", WiFi.localIP().toString().c_str());
-  else      snprintf(l[3], 28, "%s", wifiSsid.c_str());
-  snprintf(l[4], 28, "Up %lu  Fail %lu", (unsigned long)upOk, (unsigned long)upFail);
-  if (wifi) snprintf(l[5], 28, "Sig %d  Bat %d%%", (int)WiFi.RSSI(), (int)M5.Power.getBatteryLevel());
-  else      snprintf(l[5], 28, "Battery %d%%", (int)M5.Power.getBatteryLevel());
-  for (int i = 0; i < 6; i++) {
-    uint16_t c = TFT_WHITE;
-    if (i == 0) c = TFT_CYAN;
-    if (i == 1) c = keyError ? TFT_RED : linked ? TFT_GREEN : TFT_YELLOW;
-    if (i == 2) c = wifi ? TFT_GREEN : TFT_RED;
-    d.setTextColor(c, TFT_BLACK);
-    snprintf(line, sizeof(line), "%-20s", l[i]);
-    d.setCursor(0, 1 + i * 22);
-    d.print(line);
-  }
+  uint16_t c;
+  String st = onlineText(&c);
+  pageLine(0, String("Code ") + devCode, TFT_CYAN, 32);
+  M5.Display.fillRect(208, 0, 32, 24, TFT_BLACK);
+  drawBars(212, 4);
+  pageLine(1, st, c);
+  pageLine(2, wifi ? "IP " + WiFi.localIP().toString() : wifiSsid, TFT_WHITE);
+  pageLine(3, "Up " + String((unsigned long)upOk) + "   Fail " + String((unsigned long)upFail), TFT_WHITE);
+  pageLine(4, "Battery " + String((int)M5.Power.getBatteryLevel()) + "%", TFT_WHITE);
+}
+
+void drawSensitivity() {
+  pageLine(0, "Sensitivity", TFT_CYAN);
+  for (int i = 0; i < 3; i++)
+    pageLine(1 + i, String(i == sensIdx ? "> " : "   ") + SENS_NAME[i], i == sensIdx ? TFT_GREEN : 0x7BEF);
+  pageLine(4, "M5 button: change", 0x7BEF);
+}
+
+void drawTimeout() {
+  pageLine(0, "Screen off after", TFT_CYAN);
+  pageLine(1, "", TFT_BLACK);
+  pageLine(2, String("> ") + TIMEOUT_NAME[timeoutIdx], TFT_GREEN);
+  pageLine(3, "", TFT_BLACK);
+  pageLine(4, "M5 button: change", 0x7BEF);
+}
+
+void saveSettings() {
+  prefs.putUChar("sens", (uint8_t)sensIdx);
+  prefs.putUChar("tmo", (uint8_t)timeoutIdx);
 }
 
 // ================= WEB PAGE (PC view) =================
@@ -518,6 +577,9 @@ canvas{width:100%;height:220px;background:#000;border:1px solid #222;display:blo
 button{background:#222;color:#fff;border:1px solid #444;padding:6px 12px;margin-right:6px;cursor:pointer}
 button.on{background:#0a5;border-color:#0a5}
 #info{color:#888;font-size:13px}
+.set{margin-top:14px;color:#ccc;font-size:14px}
+.set select{background:#222;color:#fff;border:1px solid #444;padding:5px;margin:0 14px 0 6px}
+#saved{color:#0c0}
 </style></head><body><div class="box">
 <h1>BARK MONITOR <span id="dot"></span></h1>
 <div id="st">...</div>
@@ -525,7 +587,15 @@ button.on{background:#0a5;border-color:#0a5}
 <canvas id="g" width="960" height="220"></canvas>
 <div class="btns"><button data-s="0" class="on">1 MIN</button><button data-s="1">10 MIN</button><button data-s="2">1 HR</button></div>
 <div id="info"></div>
+<div class="set">Sensitivity<select id="sens"><option value="0">HIGH</option><option value="1">MED</option><option value="2">LOW</option></select>
+Screen off after<select id="tmo"><option value="0">Never</option><option value="1">30 sec</option><option value="2">1 min</option><option value="3">5 min</option><option value="4">15 min</option></select>
+<span id="saved"></span></div>
 </div><script>
+let loaded=false;
+['sens','tmo'].forEach(id=>document.getElementById(id).onchange=async()=>{
+const q='sens='+document.getElementById('sens').value+'&tmo='+document.getElementById('tmo').value;
+try{await fetch('/set?'+q,{method:'POST'});document.getElementById('saved').textContent='Saved';
+setTimeout(()=>document.getElementById('saved').textContent='',2000);}catch(e){}});
 let sc=0;const g=document.getElementById('g'),x=g.getContext('2d');
 document.querySelectorAll('button').forEach(b=>b.onclick=()=>{sc=+b.dataset.s;
 document.querySelectorAll('button').forEach(o=>o.classList.toggle('on',o===b));});
@@ -533,6 +603,7 @@ const Y=d=>{d=Math.max(-90,Math.min(-10,d));return(-10-d)/80*(g.height-1)};
 const P=d=>Math.max(0,Math.min(100,(d+90)/80*100));
 async function tick(){try{const r=await fetch('/status?s='+sc);const j=await r.json();
 const st=document.getElementById('st');
+if(!loaded){document.getElementById('sens').value=j.sens;document.getElementById('tmo').value=j.tmo;loaded=true;}
 if(j.st=='RECORDING'){st.textContent='REC '+Math.floor(j.t/60)+':'+String(j.t%60).padStart(2,'0');st.style.color='#f33';}
 else if(j.st=='BARKING'){st.textContent='BARKING '+j.t+'s';st.style.color='#ff0';}
 else{st.textContent='LISTENING';st.style.color='#0f0';}
@@ -562,11 +633,11 @@ void handleStatus() {
   bool failNow = lastHttp != 0 && (lastHttp < 200 || lastHttp > 299);
   int n = snprintf(js, sizeof(js),
     "{\"st\":\"%s\",\"t\":%lu,\"lvl\":%d,\"trig\":%d,\"barks\":%lu,\"clips\":%lu,"
-    "\"up\":%lu,\"fail\":%lu,\"fail_now\":%d,\"rssi\":%d,\"ip\":\"%s\",\"code\":\"%s\",\"linked\":%d,\"h\":[",
+    "\"up\":%lu,\"fail\":%lu,\"fail_now\":%d,\"rssi\":%d,\"ip\":\"%s\",\"code\":\"%s\",\"linked\":%d,\"sens\":%d,\"tmo\":%d,\"h\":[",
     w, (unsigned long)secs, (int)lroundf(levelDb), (int)lroundf(trigDb),
     (unsigned long)barks, (unsigned long)clipsDone, (unsigned long)upOk,
     (unsigned long)upFail, failNow ? 1 : 0, (int)WiFi.RSSI(),
-    WiFi.localIP().toString().c_str(), devCode, linked ? 1 : 0);
+    WiFi.localIP().toString().c_str(), devCode, linked ? 1 : 0, (int)sensIdx, (int)timeoutIdx);
   for (int i = 0; i < GW && n < (int)sizeof(js) - 8; i++) {
     int idx = (hhead[s] + i) % GW;
     int code = (hist[s][idx] + 100) * 4 + (hflag[s][idx] & 3);
@@ -576,10 +647,20 @@ void handleStatus() {
   server.send(200, "application/json", js);
 }
 
+void handleSet() {
+  if (server.hasArg("sens")) { int v = server.arg("sens").toInt(); if (v >= 0 && v < 3) sensIdx = v; }
+  if (server.hasArg("tmo"))  { int v = server.arg("tmo").toInt();  if (v >= 0 && v < 5) timeoutIdx = v; }
+  saveSettings();
+  needClear = true;
+  lastActivityMs = millis();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
 void startNetServices() {
   MDNS.begin(HOSTNAME);
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
+  server.on("/set", HTTP_POST, handleSet);
   server.begin();
   MDNS.addService("http", "tcp", 80);
   Serial.printf("Wi-Fi connected. Open http://%s.local or http://%s\n",
@@ -686,6 +767,8 @@ void loadIdentity() {
   wifiSsid = prefs.getString("ssid", "");
   wifiPass = prefs.getString("pass", "");
   devKey   = prefs.getString("key", "");
+  sensIdx    = prefs.getUChar("sens", 1) % 3;
+  timeoutIdx = prefs.getUChar("tmo", 2) % 5;
   WiFi.setHostname(HOSTNAME);
   WiFi.mode(WIFI_STA);              // MAC is readable once Wi-Fi is set up
   uint64_t mac = ESP.getEfuseMac();   // factory MAC, byte 0 in the low bits
@@ -759,16 +842,36 @@ void loop() {
     delay(800);
     ESP.restart();
   }
-  if (M5.BtnB.wasClicked() || M5.BtnPWR.wasClicked()) {
-    screenMode = 1 - screenMode;
-    needClear = true;
+  static uint32_t ignoreUntil = 0;
+  bool anyPress = M5.BtnA.wasPressed() || M5.BtnB.wasPressed() || M5.BtnPWR.wasClicked();
+  if (anyPress) {
+    lastActivityMs = millis();
+    if (!screenOn) {                 // first press only wakes the screen
+      screenOn = true;
+      M5.Display.wakeup(); M5.Display.setBrightness(96);
+      needClear = true;
+      ignoreUntil = millis() + 700;
+    }
   }
-  if (M5.BtnA.wasHold()) {
-    screenOn = !screenOn;
-    if (screenOn) { M5.Display.wakeup(); M5.Display.setBrightness(96); needClear = true; }
-    else { M5.Display.setBrightness(0); M5.Display.sleep(); }
-  } else if (M5.BtnA.wasClicked()) {
-    scaleIdx = (scaleIdx + 1) % 3;
+  if (millis() >= ignoreUntil) {
+    if (M5.BtnB.wasClicked() || M5.BtnPWR.wasClicked()) {
+      screenMode = (screenMode + 1) % PAGES;
+      needClear = true;
+    }
+    if (M5.BtnA.wasHold()) {
+      screenOn = false;
+      M5.Display.setBrightness(0); M5.Display.sleep();
+    } else if (M5.BtnA.wasClicked()) {
+      if (screenMode == 0) scaleIdx = (scaleIdx + 1) % 3;
+      else if (screenMode == 2) { sensIdx = (sensIdx + 1) % 3; saveSettings(); }
+      else if (screenMode == 3) { timeoutIdx = (timeoutIdx + 1) % 5; saveSettings(); }
+    }
+  }
+  // screen timeout
+  uint32_t tmo = TIMEOUT_SEC[timeoutIdx];
+  if (screenOn && tmo && millis() - lastActivityMs > tmo * 1000UL) {
+    screenOn = false;
+    M5.Display.setBrightness(0); M5.Display.sleep();
   }
 
   // network services once Wi-Fi is up; report Wi-Fi changes on Serial
@@ -781,9 +884,11 @@ void loop() {
   static uint32_t lastDraw = 0;
   if (screenOn && millis() - lastDraw >= 200) {
     lastDraw = millis();
-    if (needClear) { M5.Display.fillScreen(TFT_BLACK); needClear = false; }
+    if (needClear) { M5.Display.fillScreen(TFT_BLACK); clearPageCache(); needClear = false; }
     if (screenMode == 0) { drawMain(); drawGraph(); }
-    else drawInfo();
+    else if (screenMode == 1) drawInfo();
+    else if (screenMode == 2) drawSensitivity();
+    else drawTimeout();
   }
   delay(5);
 }
