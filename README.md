@@ -12,6 +12,11 @@
   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, with `https://app.barkmeter.com/auth/google/callback`
   as the client's redirect URI. Email and password sign-in stays as the owner's backup.
 
+- Alpha tester requests: the sign-in page has a "Request to be an alpha tester" button. Requests (with the
+  visitor's approximate location from Cloudflare) show on the Admin tab; approving adds the email to the Google
+  sign-in list. Emails go out through `mail/Mail.gs`, an Apps Script web app owned by barkmeterapp@gmail.com
+  (Worker secrets `MAIL_URL` and `MAIL_KEY`). Optional bot check: Worker secrets `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET`.
+
 - `stick/BarkListener/` — firmware for the Bark Stick (M5StickC Plus / Plus SE). Open it in Arduino IDE
   (board M5StickCPlus, libraries M5Unified + M5GFX). Wi-Fi is set from a phone through the Stick's
   "BarkStick-XXXXXX" hotspot; the 6-character code on its screen links it on the website.

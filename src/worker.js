@@ -9,11 +9,15 @@
  *   /auth/google      "Sign in with Google" (approved emails only; set on the Admin tab)
  *   /api/stick/hello, /api/stick/clip   Bark Stick (M5StickC) check-in and 10 s WAV uploads
  *
+ *   /api/tester-request   public "Request to be an alpha tester" form (owner approves on the Admin tab)
+ *
  * Secrets (Worker → Settings → Variables and Secrets):
  *   APPS_SCRIPT_URL       the Apps Script web app address (ends in /exec)
  *   APPS_SCRIPT_KEY       the Apps Script secret key (also the code that creates the owner account)
  *   GOOGLE_CLIENT_ID      Google Cloud → Google Auth Platform → Clients (Web application)
  *   GOOGLE_CLIENT_SECRET  same client; redirect URI is <site>/auth/google/callback
+ *   MAIL_URL, MAIL_KEY    optional: the barkmeterapp@gmail.com mail script (see mail/Mail.gs) for tester emails
+ *   TURNSTILE_SITE_KEY, TURNSTILE_SECRET   optional: Cloudflare Turnstile bot check on the request form
  */
 import { Buffer } from 'node:buffer';
 
@@ -52,7 +56,10 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS clips_drive ON clips (drive_id)`,
   `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
   `CREATE TABLE IF NOT EXISTS sticks (code TEXT PRIMARY KEY, secret_hash TEXT, user TEXT, name TEXT,
-     created TEXT, last_seen TEXT, session_id TEXT)`
+     created TEXT, last_seen TEXT, session_id TEXT)`,
+  `CREATE TABLE IF NOT EXISTS tester_requests (id TEXT PRIMARY KEY, email TEXT, created TEXT, ip TEXT,
+     country TEXT, region TEXT, city TEXT, status TEXT, decided TEXT)`,
+  `CREATE INDEX IF NOT EXISTS tester_requests_email ON tester_requests (email)`
 ];
 
 let schemaReady = null;
@@ -545,7 +552,7 @@ async function googleCallback(req, env, url) {
   let u = await env.DB.prepare('SELECT email, active FROM users WHERE email = ?').bind(email).first();
   if (!u) {
     const allow = await getGoogleAllow(env);
-    if (!allow.includes(email)) return backWithError(url, email + ' is not on the tester list yet. Ask the Bark Meter owner to add it.');
+    if (!allow.includes(email)) return backWithError(url, email + ' is not on the tester list yet. Tap "Request to be an alpha tester" below.');
     const count = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first()).n;
     if (count === 0) return backWithError(url, 'Create the owner account first.');
     if (count >= MAX_TESTERS) return backWithError(url, 'The tester list is full.');
@@ -583,6 +590,8 @@ async function handleApi(req, env, ctx, url) {
   }
   if (p === '/api/rpc' && method === 'GET') return Response.redirect(url.origin + '/', 302); // listener's dashboard link
   if (p === '/api/device/claim' && method === 'POST') return claimDevice(env, body);
+  if (p === '/api/public-config' && method === 'GET') return okRes({ turnstileSiteKey: env.TURNSTILE_SITE_KEY || '' });
+  if (p === '/api/tester-request' && method === 'POST') return testerRequest(req, env, ctx, body);
 
   const me = await currentUser(req, env);
   if (p === '/api/rpc' && method === 'POST') {
@@ -675,6 +684,11 @@ async function handleApi(req, env, ctx, url) {
     return okRes(true);
   }
   if (p === '/api/admin/sync' && method === 'POST') return okRes(await runSync(env));
+  if (p === '/api/admin/requests' && method === 'GET') {
+    const rows = (await env.DB.prepare('SELECT * FROM tester_requests ORDER BY created DESC LIMIT 300').all()).results;
+    return okRes({ requests: rows, mail: !!(env.MAIL_URL && env.MAIL_KEY), turnstile: !!(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET) });
+  }
+  if (p === '/api/admin/request' && method === 'POST') return decideRequest(req, env, ctx, body);
   return errRes('Not found', 404);
 }
 
@@ -912,6 +926,95 @@ function updateUserFromSheet(env, o) {
     `UPDATE users SET name = ?, active = CASE WHEN role = 'owner' THEN 1 ELSE ? END, updated = ?, dirty = 0
      WHERE email = ? AND updated < ?`
   ).bind(str(o.name).slice(0, 60) || 'Tester', o.active ? 1 : 0, num(o.updated), normEmail(o.email), num(o.updated));
+}
+
+/* ================================================================ alpha tester requests
+ * Anyone can ask to be a tester. Cloudflare adds the visitor's approximate location (from the IP
+ * address) to every request, so the owner can spot sign-ups from outside the US. Approving adds the
+ * email to the Google sign-in list and emails the tester from barkmeterapp@gmail.com. */
+
+const APPROVAL_DAYS = 7;
+const SITE = 'https://app.barkmeter.com';
+
+async function sendMail(env, to, subject, body) {
+  if (!env.MAIL_URL || !env.MAIL_KEY) return false;
+  try {
+    const res = await fetch(env.MAIL_URL, {
+      method: 'POST', redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ key: env.MAIL_KEY, to, subject, body })
+    });
+    const j = await res.json().catch(() => ({}));
+    return !!j.ok;
+  } catch (e) { return false; }
+}
+
+async function testerRequest(req, env, ctx, b) {
+  const email = normEmail(b.email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return errRes('Enter a valid email address.');
+  const ip = req.headers.get('cf-connecting-ip') || '';
+  if (env.TURNSTILE_SECRET) {
+    const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST', body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: String(b.token || ''), remoteip: ip })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!j.success) return errRes('Complete the "Verify you are human" check, then try again.');
+  }
+  const dayAgo = new Date(Date.now() - 86400000).toISOString();
+  const recent = (await env.DB.prepare('SELECT COUNT(*) AS n FROM tester_requests WHERE ip = ? AND created > ?').bind(ip, dayAgo).first()).n;
+  if (recent >= 5) return errRes('Too many requests from your connection today. Try again tomorrow.');
+
+  if ((await getGoogleAllow(env)).includes(email) || await env.DB.prepare('SELECT 1 FROM users WHERE email = ?').bind(email).first()) {
+    return okRes({ status: 'approved' });
+  }
+  if (await env.DB.prepare(`SELECT 1 FROM tester_requests WHERE email = ? AND status = 'pending'`).bind(email).first()) {
+    return okRes({ status: 'pending' });
+  }
+  const pending = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM tester_requests WHERE status = 'pending'`).first()).n;
+  if (pending >= 500) return errRes('The waiting list is full right now. Try again later.');
+
+  const cf = req.cf || {};
+  const loc = { country: String(cf.country || ''), region: String(cf.region || cf.regionCode || ''), city: String(cf.city || '') };
+  await env.DB.prepare(
+    `INSERT INTO tester_requests (id, email, created, ip, country, region, city, status, decided) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '')`
+  ).bind('R' + Date.now().toString(36) + '-' + randomHex(2), email, nowIso(), ip, loc.country, loc.region, loc.city).run();
+
+  ctx.waitUntil((async () => {
+    await sendMail(env, email, 'BarkMeter alpha tester request received',
+      `Thanks for asking to test BarkMeter.\n\nApprovals usually take up to ${APPROVAL_DAYS} days. We'll email you at this address when you're approved, ` +
+      `and then you can sign in with Google at ${SITE}.\n\nIf you didn't ask for this, you can ignore this email.\n\nBarkMeter`);
+    const owner = await env.DB.prepare(`SELECT email FROM users WHERE role = 'owner' LIMIT 1`).first();
+    if (owner) {
+      const where = [loc.city, loc.region, loc.country].filter(Boolean).join(', ') || 'unknown location';
+      await sendMail(env, owner.email, 'New BarkMeter tester request' + (loc.country && loc.country !== 'US' ? ' (outside US)' : ''),
+        `${email} asked to be an alpha tester.\nLocation: ${where}\n\nApprove or deny it on the Admin tab: ${SITE}`);
+    }
+  })());
+  return okRes({ status: 'received', days: APPROVAL_DAYS });
+}
+
+async function decideRequest(req, env, ctx, b) {
+  const r = await env.DB.prepare('SELECT * FROM tester_requests WHERE id = ?').bind(String(b.id || '')).first();
+  if (!r) return errRes('Request not found.', 404);
+  const action = b.action;
+  if (!['approve', 'deny', 'pending'].includes(action)) return errRes('Bad action.');
+  if (action === 'approve') {
+    const allow = await getGoogleAllow(env);
+    if (!allow.includes(r.email)) {
+      if (allow.length >= 200) return errRes('The approved list is full (200 max).');
+      allow.push(r.email);
+      await setMeta(env, 'google_allow', JSON.stringify(allow));
+    }
+  }
+  const status = action === 'approve' ? 'approved' : action === 'deny' ? 'denied' : 'pending';
+  await env.DB.prepare('UPDATE tester_requests SET status = ?, decided = ? WHERE id = ?').bind(status, action === 'pending' ? '' : nowIso(), r.id).run();
+  let mailed = false;
+  if (action === 'approve' && r.status !== 'approved') {
+    mailed = await sendMail(env, r.email, "You're approved to test BarkMeter",
+      `Good news: you're approved as a BarkMeter alpha tester.\n\nSign in with Google at ${SITE} using this address (${r.email}).\n` +
+      `Inside you'll find the Listener, the Android app and a Feedback tab for anything that needs fixing.\n\nThanks for helping test it.\n\nBarkMeter`);
+  }
+  return okRes({ status, mailed });
 }
 
 /* ================================================================ sync */

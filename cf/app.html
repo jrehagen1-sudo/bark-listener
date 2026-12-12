@@ -32,6 +32,12 @@
   table{width:100%;border-collapse:collapse;font-size:14px} td{padding:6px 4px;border-top:1px solid var(--line);vertical-align:top}
   .hidden{display:none}
   .gbtn{background:#fff;color:#1f1f1f;font-weight:600}
+  .reqbtn{background:#c2410c;color:#fff}
+  .filt{display:flex;gap:6px;margin:4px 0 8px;flex-wrap:wrap}
+  .filt button{background:transparent;border:1px solid var(--line);color:var(--muted);padding:5px 10px;font-size:13px}
+  .filt button.on{background:var(--text);color:var(--bg);border-color:var(--text)}
+  li.foreign{background:rgba(248,81,73,.10);border-radius:8px;padding:10px 8px}
+  .loc.bad{color:var(--bad)}
 </style>
 </head>
 <body>
@@ -44,6 +50,18 @@
     <a class="big gbtn" href="/auth/google">Sign in with Google</a>
     <p class="sub" style="margin:10px 0 0">Testers: use the Gmail address you gave the Bark Meter owner.</p>
     <div class="msg" id="gMsg"></div>
+  </div>
+  <div class="card" id="reqCard">
+    <button class="big reqbtn" id="reqOpen">Request to be an alpha tester</button>
+    <div id="reqForm" class="hidden" style="margin-top:12px">
+      <p class="sub" style="margin:0 0 4px">BarkMeter is free during testing. Enter the Gmail address you'll sign in with.</p>
+      <input id="reqEmail" type="email" autocomplete="email" placeholder="name@gmail.com">
+      <div id="tsBox" style="margin-top:10px"></div>
+      <button class="go big" id="reqBtn" style="margin-top:10px">Request access</button>
+      <div class="msg" id="reqMsg"></div>
+      <p class="sub" style="margin:6px 0 0">🔒 Your approximate location is recorded for security.</p>
+    </div>
+    <div id="reqDone" class="hidden" style="margin-top:12px"></div>
   </div>
   <div class="sub" style="margin-top:6px"><a href="#" id="pwToggle">Sign in with email and password instead</a></div>
   <div class="card hidden" id="pwCard">
@@ -123,6 +141,12 @@
   <div id="p-admin" class="card hidden">
     <h2>Owner tools</h2>
     <div id="secretWarn" class="msg"></div>
+    <h2 style="margin-top:6px">Tester requests</h2>
+    <div class="filt" id="reqFilt">
+      <button data-s="pending" class="on">Pending</button><button data-s="approved">Approved</button><button data-s="denied">Denied</button>
+    </div>
+    <div class="msg" id="reqWarn"></div>
+    <ul id="reqList"></ul>
     <label>Approved Google emails (one per line)</label>
     <textarea id="gAllow" placeholder="tester@gmail.com"></textarea>
     <div class="row" style="margin-top:6px"><span class="sub">Only these addresses can create an account with "Sign in with Google".</span><button class="ghost" id="gAllowBtn">Save list</button></div>
@@ -203,6 +227,44 @@
   $('aPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('aBtn').click(); });
   $('logoutBtn').onclick = async () => { try { await api('/api/logout', {}); } catch (e) {} me = null; showAuth(); };
 
+  /* ---------------- alpha tester request */
+  let tsWidget = null;
+  $('reqOpen').onclick = async () => {
+    $('reqOpen').classList.add('hidden'); $('reqForm').classList.remove('hidden'); $('reqEmail').focus();
+    try {
+      const cfg = await api('/api/public-config');
+      if (cfg.turnstileSiteKey && !tsWidget) {
+        await new Promise((ok, bad) => {
+          const sc = document.createElement('script');
+          sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+          sc.onload = ok; sc.onerror = bad; document.head.append(sc);
+        });
+        tsWidget = window.turnstile.render('#tsBox', { sitekey: cfg.turnstileSiteKey, theme: 'dark' });
+      }
+    } catch (e) {}
+  };
+  $('reqBtn').onclick = async () => {
+    const email = $('reqEmail').value.trim().toLowerCase();
+    $('reqMsg').className = 'msg';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { $('reqMsg').textContent = 'Enter a valid email address.'; return; }
+    const token = tsWidget !== null && window.turnstile ? window.turnstile.getResponse(tsWidget) : '';
+    if (tsWidget !== null && !token) { $('reqMsg').textContent = 'Complete the "Verify you are human" check first.'; return; }
+    $('reqBtn').disabled = true; $('reqMsg').textContent = 'Sending…';
+    try {
+      const r = await api('/api/tester-request', { email, token });
+      const done = $('reqDone');
+      if (r.status === 'approved') done.replaceChildren(el('b', {}, "You're already approved."), el('p', { class: 'sub' }, 'Use "Sign in with Google" above with ' + email + '.'));
+      else if (r.status === 'pending') done.replaceChildren(el('b', {}, 'Your request is already in.'), el('p', { class: 'sub' }, 'Approvals usually take up to 7 days. We\'ll email ' + email + ' when you\'re approved.'));
+      else done.replaceChildren(el('b', { class: 'ok' }, 'Request received'), el('p', { class: 'sub' }, 'Approvals usually take up to 7 days. We\'ll email ' + email + ' when you\'re approved.'));
+      $('reqForm').classList.add('hidden'); done.classList.remove('hidden');
+    } catch (e) {
+      $('reqMsg').textContent = e.message;
+      if (tsWidget !== null && window.turnstile) window.turnstile.reset(tsWidget);
+    }
+    $('reqBtn').disabled = false;
+  };
+  $('reqEmail').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('reqBtn').click(); });
+
   /* ---------------- app */
   function showAuth() { $('appView').classList.add('hidden'); $('authView').classList.remove('hidden'); }
   function showApp() {
@@ -219,7 +281,7 @@
   function show(p) {
     document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.p === p));
     ['log', 'fb', 'admin'].forEach((x) => $('p-' + x).classList.toggle('hidden', x !== p));
-    if (p === 'log') loadLog(); else if (p === 'fb') loadFb(); else loadAdmin();
+    if (p === 'log') loadLog(); else if (p === 'fb') loadFb(); else { loadAdmin(); loadRequests(); }
   }
 
   /* ---------------- my log */
@@ -300,12 +362,12 @@
       $('secretWarn').textContent = (miss.length ? 'Sync is off until you add these secrets in Cloudflare: ' + miss.join(', ') + '. ' : '')
         + (d.secrets.google ? '' : 'Google sign-in is off until you add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Cloudflare.');
       const s = d.sync || {};
-      $('syncInfo').replaceChildren(
+      $('syncInfo').replaceChildren(...[
         el('div', {}, s.at ? 'Last sync: ' + fmtDT(s.at) + (s.ok ? ' ✓' : ' — problem') : 'Not synced yet (runs every 5 minutes).'),
         s.error ? el('div', { class: 'msg' }, s.error) : null,
         s.clipError ? el('div', { class: 'msg' }, 'Clip: ' + s.clipError) : null,
         el('div', {}, d.counts.episodes + ' episodes · ' + d.counts.clips + ' clips on Cloudflare'),
-        el('div', {}, 'Waiting to go to Google: ' + d.counts.rows_waiting + ' rows, ' + d.counts.clips_waiting + ' clips'));
+        el('div', {}, 'Waiting to go to Google: ' + d.counts.rows_waiting + ' rows, ' + d.counts.clips_waiting + ' clips')].filter(Boolean));
       $('userRows').replaceChildren(...d.users.map((u) => {
         const t = el('button', { class: 'ghost', style: 'padding:6px 10px' }, u.active ? 'Turn off' : 'Turn on');
         t.onclick = async () => { await api('/api/admin/user', { email: u.email, active: !u.active }); loadAdmin(); };
@@ -319,6 +381,46 @@
       sel.value = cur;
       $('viewAs').classList.toggle('hidden', d.users.length < 2);
     } catch (e) { $('secretWarn').textContent = e.message; }
+  }
+  let reqFilter = 'pending';
+  document.querySelectorAll('#reqFilt button').forEach((b) => {
+    b.onclick = () => { reqFilter = b.dataset.s; loadRequests(); };
+  });
+  async function loadRequests() {
+    document.querySelectorAll('#reqFilt button').forEach((b) => b.classList.toggle('on', b.dataset.s === reqFilter));
+    const list = $('reqList');
+    try {
+      const d = await api('/api/admin/requests');
+      const counts = { pending: 0, approved: 0, denied: 0 };
+      d.requests.forEach((r) => { counts[r.status] = (counts[r.status] || 0) + 1; });
+      document.querySelectorAll('#reqFilt button').forEach((b) => { b.textContent = b.dataset.s[0].toUpperCase() + b.dataset.s.slice(1) + ' ' + counts[b.dataset.s]; });
+      $('reqWarn').textContent = d.mail ? '' : 'Tester emails are off until you add MAIL_URL and MAIL_KEY in Cloudflare.';
+      const rows = d.requests.filter((r) => r.status === reqFilter);
+      if (!rows.length) { list.replaceChildren(el('li', { class: 'muted' }, reqFilter === 'pending' ? 'No requests waiting.' : 'None.')); return; }
+      list.replaceChildren(...rows.map((r) => {
+        const foreign = r.country && r.country !== 'US';
+        const where = [r.city, r.region, r.country].filter(Boolean).join(', ') || 'Location unknown';
+        const btn = (label, action) => {
+          const b = el('button', { class: 'ghost', style: 'flex:1;padding:8px' }, label);
+          b.onclick = async () => {
+            if (action === 'approve' && foreign && !confirm(r.email + ' is from outside the US (' + where + '). Approve anyway?')) return;
+            b.disabled = true;
+            try {
+              const res = await api('/api/admin/request', { id: r.id, action });
+              if (action === 'approve' && !res.mailed && d.mail) alert('Approved, but the approval email did not send. Let ' + r.email + ' know yourself.');
+              loadRequests(); loadAdmin();
+            } catch (e) { alert(e.message); b.disabled = false; }
+          };
+          return b;
+        };
+        const acts = r.status === 'pending' ? [btn('✓ Approve', 'approve'), btn('✕ Deny', 'deny')]
+          : r.status === 'denied' ? [btn('Approve instead', 'approve'), btn('Back to pending', 'pending')] : [];
+        return el('li', { class: foreign ? 'foreign' : '' },
+          el('div', { class: 'row' }, el('b', {}, r.email), el('span', { class: 'sub' }, fmtDT(r.created))),
+          el('div', { class: 'sub loc' + (foreign ? ' bad' : '') }, (foreign ? '⚠ ' : '📍 ') + where + (foreign ? ' · outside US' : '') + (r.ip ? ' · IP ' + r.ip : '')),
+          acts.length ? el('div', { class: 'row', style: 'margin-top:8px;flex-wrap:nowrap' }, acts) : null);
+      }));
+    } catch (e) { list.replaceChildren(el('li', { class: 'msg' }, e.message)); }
   }
   $('gAllowBtn').onclick = async () => {
     try {
