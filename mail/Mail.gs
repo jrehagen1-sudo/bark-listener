@@ -6,7 +6,7 @@
  * run testMail once to allow sending, then Deploy > New deployment > Web app,
  * Execute as: Me, Who has access: Anyone. Put the web app URL in the Worker secret MAIL_URL.
  */
-const MAIL_KEY = 'PASTE_MAIL_KEY_HERE';
+const MAIL_KEY = 'aff0c6afce0645881cbdf2cf932834e8d2c8fc9f';
 
 function doPost(e) {
   let d;
