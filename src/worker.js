@@ -684,6 +684,10 @@ async function handleApi(req, env, ctx, url) {
     return okRes(true);
   }
   if (p === '/api/admin/sync' && method === 'POST') return okRes(await runSync(env));
+  if (p === '/api/admin/mail-test' && method === 'POST') {
+    const err = await sendMail(env, me.email, 'BarkMeter mail test from Cloudflare', 'If you can read this, tester emails work.');
+    return err ? errRes('Mail test failed: ' + err) : okRes(true);
+  }
   if (p === '/api/admin/requests' && method === 'GET') {
     const rows = (await env.DB.prepare('SELECT * FROM tester_requests ORDER BY created DESC LIMIT 300').all()).results;
     return okRes({ requests: rows, mail: !!(env.MAIL_URL && env.MAIL_KEY), turnstile: !!(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET) });
@@ -937,16 +941,21 @@ const APPROVAL_DAYS = 7;
 const SITE = 'https://app.barkmeter.com';
 
 async function sendMail(env, to, subject, body) {
-  if (!env.MAIL_URL || !env.MAIL_KEY) return false;
+  if (!env.MAIL_URL || !env.MAIL_KEY) return 'MAIL_URL or MAIL_KEY is missing';
   try {
     const res = await fetch(env.MAIL_URL, {
       method: 'POST', redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({ key: env.MAIL_KEY, to, subject, body })
     });
-    const j = await res.json().catch(() => ({}));
-    return !!j.ok;
-  } catch (e) { return false; }
+    const text = await res.text();
+    let j = null;
+    try { j = JSON.parse(text); } catch (e) {}
+    if (j && j.ok) return '';
+    if (j) return 'mail script said: ' + j.error;
+    const t = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    return 'mail script reply was not JSON (HTTP ' + res.status + '): ' + t;
+  } catch (e) { return 'could not reach the mail script: ' + (e && e.message || e); }
 }
 
 async function testerRequest(req, env, ctx, b) {
@@ -1008,13 +1017,14 @@ async function decideRequest(req, env, ctx, b) {
   }
   const status = action === 'approve' ? 'approved' : action === 'deny' ? 'denied' : 'pending';
   await env.DB.prepare('UPDATE tester_requests SET status = ?, decided = ? WHERE id = ?').bind(status, action === 'pending' ? '' : nowIso(), r.id).run();
-  let mailed = false;
+  let mailed = false, mailError = '';
   if (action === 'approve' && r.status !== 'approved') {
-    mailed = await sendMail(env, r.email, "You're approved to test BarkMeter",
+    mailError = await sendMail(env, r.email, "You're approved to test BarkMeter",
       `Good news: you're approved as a BarkMeter alpha tester.\n\nSign in with Google at ${SITE} using this address (${r.email}).\n` +
       `Inside you'll find the Listener, the Android app and a Feedback tab for anything that needs fixing.\n\nThanks for helping test it.\n\nBarkMeter`);
+    mailed = !mailError;
   }
-  return okRes({ status, mailed });
+  return okRes({ status, mailed, mailError });
 }
 
 /* ================================================================ sync */

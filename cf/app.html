@@ -146,6 +146,7 @@
       <button data-s="pending" class="on">Pending</button><button data-s="approved">Approved</button><button data-s="denied">Denied</button>
     </div>
     <div class="msg" id="reqWarn"></div>
+    <div><button class="ghost" id="mailTestBtn" style="padding:6px 10px;font-size:13px">Send test email to me</button></div>
     <ul id="reqList"></ul>
     <label>Approved Google emails (one per line)</label>
     <textarea id="gAllow" placeholder="tester@gmail.com"></textarea>
@@ -407,7 +408,7 @@
             b.disabled = true;
             try {
               const res = await api('/api/admin/request', { id: r.id, action });
-              if (action === 'approve' && !res.mailed && d.mail) alert('Approved, but the approval email did not send. Let ' + r.email + ' know yourself.');
+              if (action === 'approve' && !res.mailed && d.mail) alert('Approved, but the approval email did not send (' + res.mailError + '). Let ' + r.email + ' know yourself.');
               loadRequests(); loadAdmin();
             } catch (e) { alert(e.message); b.disabled = false; }
           };
@@ -422,6 +423,11 @@
       }));
     } catch (e) { list.replaceChildren(el('li', { class: 'msg' }, e.message)); }
   }
+  $('mailTestBtn').onclick = async () => {
+    $('mailTestBtn').disabled = true;
+    try { await api('/api/admin/mail-test', {}); alert('Test email sent to ' + me.email + '.'); } catch (e) { alert(e.message); }
+    $('mailTestBtn').disabled = false;
+  };
   $('gAllowBtn').onclick = async () => {
     try {
       const list = await api('/api/admin/google-allow', { emails: $('gAllow').value });
