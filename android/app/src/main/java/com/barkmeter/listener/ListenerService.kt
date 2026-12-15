@@ -47,7 +47,8 @@ class ListenerService : Service() {
         private const val MIN_BARK_FRAMES = 3         // seconds of barking needed before an episode is logged
         private const val START_BARK_SEC = 10         // seconds of barking before recording starts (not recorded)
         private const val STOP_QUIET_SEC = 30         // seconds of quiet that stop a recording
-        private const val FILE_MINUTES = 5            // length of each recording file while barking continues
+        private const val KEEP_MINUTES = 5            // keep the first and the last 5 minutes of barking
+        private const val PAD_FRAMES = 2              // seconds of quiet kept after the last bark in a file
         private const val HEARTBEAT_MS = 5 * 60 * 1000L
 
         fun start(ctx: Context) {
@@ -182,6 +183,7 @@ class ListenerService : Service() {
         keepListening = false
         releaseLocks()
         if (!net.isShutdown) net.shutdownNow()
+        encoder.shutdown()
         Live.running = false
         super.onDestroy()
     }
@@ -189,16 +191,17 @@ class ListenerService : Service() {
     /* ================================================================ listening loop */
 
     private var engine: BarkEngine? = null
-    private val keeper = ClipKeeper<Seg>()
     private val gate = RecGate(START_BARK_SEC, STOP_QUIET_SEC)
     private val mute = SpeechMute(FRAME)
     private var voiceLogged = false
-    private var writer: AacWriter? = null
+    private var recorder: BarkRecorder<AacWriter>? = null
+    private val encoder = Executors.newSingleThreadExecutor()
     private var episodeId: String? = null
     private val clipDir by lazy { File(filesDir, "clips").apply { mkdirs() } }
-    private var dayKey = ""
+    @Volatile private var dayKey = ""
 
-    private class Seg(val start: Long, val end: Long, val file: File)
+    /** Frames leaving the voice check go to this episode's recorder (only while a recording is open). */
+    private val toRecorder = SpeechMute.Out { p, n, _, bark, t -> recorder?.frame(t, p, n, bark) }
 
     @SuppressLint("MissingPermission")
     private fun listenLoop() {
@@ -293,20 +296,21 @@ class ListenerService : Service() {
                     }
                 } catch (e: Exception) {
                     Live.log("Detector error: " + e.message)
-                    mute.push(pcm, FRAME, true, writer != null, ::writeFrame)   // unknown sound: keep it out of the recording
+                    mute.push(pcm, FRAME, true, gate.recording, false, t, toRecorder)   // unknown sound: keep it out of the recording
                     continue
                 }
+                val s = BarkScore.score(cats)
+                val isBark = s.bark >= cfg.threshold
                 // Recordings keep barking only: any frame with a human voice (or next to one) is muted.
                 val (voiceScore, voiceName) = Voice.score(cats)
                 val voice = voiceScore >= Voice.THRESHOLD
-                val recording = writer != null
-                mute.push(pcm, FRAME, voice, recording, ::writeFrame)
+                val recording = gate.recording
+                mute.push(pcm, FRAME, voice, recording, isBark, t, toRecorder)
                 if (voice && recording && !voiceLogged) Live.log("Voice heard ($voiceName): muted in the recording")
                 voiceLogged = voice && recording
-                val s = BarkScore.score(cats)
                 val eng = engine!!
                 eng.feed(t, s.bark, db)
-                recordStep(t, s.bark >= cfg.threshold, (cfg.frameSec * 1000).toLong())
+                recordStep(t, isBark, (cfg.frameSec * 1000).toLong())
 
                 Live.score = s.bark
                 Live.barkRaw = s.raw
@@ -341,8 +345,8 @@ class ListenerService : Service() {
                 stopListeningAfterError()
             }
         } finally {
-            try { engine?.finish() } catch (_: Exception) {}   // logs the open episode
-            closeSegment()
+            try { mute.flush(toRecorder) } catch (_: Exception) {}
+            try { engine?.finish() } catch (_: Exception) {}   // logs the open episode (and its recordings)
             try { record?.stop() } catch (_: Exception) {}
             try { record?.release() } catch (_: Exception) {}
             try { classifier?.close() } catch (_: Exception) {}
@@ -368,42 +372,19 @@ class ListenerService : Service() {
 
     /* ================================================================ recording */
 
-    private fun startSegment() {
-        try {
-            writer = AacWriter(File(clipDir, "seg-" + System.currentTimeMillis() + ".m4a"), RATE)
-        } catch (e: Exception) {
-            Live.log("Could not start recording: " + e.message); writer = null
-        }
-    }
+    private fun newClip(index: Int, startMs: Long): AacWriter =
+        AacWriter(File(clipDir, "seg-$index-" + System.currentTimeMillis() + ".m4a"), RATE, startMs)
 
-    /** Adds one frame (already muted if a voice was heard) to the open recording file. */
-    private fun writeFrame(p: ShortArray, n: Int, @Suppress("UNUSED_PARAMETER") muted: Boolean) {
-        try { writer?.write(p, n) } catch (e: Exception) { Live.log("Recording error: " + e.message) }
-    }
-
-    /** Closes the current recording file and hands it to the ClipKeeper. */
-    private fun closeSegment() {
-        val w = writer ?: return
-        mute.flush(::writeFrame)             // the frame held back for the voice check belongs to this file
-        writer = null
-        if (w.close()) keeper.add(Seg(w.startedAt, System.currentTimeMillis(), w.file))?.file?.delete()
-    }
-
-    /** Runs after each frame: starts, splits (every 5 min) and stops recordings. */
+    /** Runs after each frame: opens and closes recording stretches (10 s of barking / 30 s of quiet). */
     private fun recordStep(t: Long, isBark: Boolean, frameMs: Long) {
         when (gate.feed(t, isBark, frameMs)) {
-            RecGate.Action.START -> {
-                startSegment(); Live.log("Recording started ($START_BARK_SEC s of barking heard)")
-            }
+            RecGate.Action.START -> Live.log("Recording started ($START_BARK_SEC s of barking heard)")
             RecGate.Action.STOP -> {
-                closeSegment(); Live.log("Recording stopped ($STOP_QUIET_SEC s of quiet)")
+                mute.flush(toRecorder)
+                recorder?.endStretch()
+                Live.log("Recording paused ($STOP_QUIET_SEC s of quiet; the quiet is not kept)")
             }
-            null -> {
-                val w = writer
-                if (w != null && System.currentTimeMillis() - w.startedAt >= FILE_MINUTES * 60_000L) {
-                    closeSegment(); startSegment()
-                }
-            }
+            null -> {}
         }
     }
 
@@ -412,18 +393,26 @@ class ListenerService : Service() {
     private fun onEpisodeStart(t: Long) {
         val iso = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(t))
         episodeId = "E" + iso + "-" + (1..4).map { "0123456789abcdefghijklmnopqrstuvwxyz".random() }.joinToString("")
-        keeper.begin()
+        recorder = BarkRecorder(
+            keepFrames = Math.round(KEEP_MINUTES * 60 * RATE / FRAME.toDouble()).toInt(),
+            padFrames = PAD_FRAMES,
+            newFile = { i, start -> newClip(i, start) },
+            background = { job ->
+                try { encoder.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) { job() }
+            }
+        )
         Live.log("Barking started (logging)")
     }
 
     private fun onEpisodeEnd(ep: Episode) {
         val id = episodeId ?: return
         episodeId = null
-        closeSegment()                       // safety: recording normally stopped 30 s after the last bark
+        mute.flush(toRecorder)
+        val rec = recorder
+        recorder = null
         gate.reset()
-        val segs = keeper.end()
         if (!ep.loggable) {
-            segs.forEach { it.file.delete() }
+            rec?.finish { files -> files.forEach { it.file.delete() } }
             Live.log("Ignored a brief detection (under ${cfg.minBarks} s of barking)")
             return
         }
@@ -441,14 +430,21 @@ class ListenerService : Service() {
             .put("sessionId", prefs.sessionId ?: "")
         outbox.add(JSONObject().put("type", "episode").put("data", row))
 
-        val hms = SimpleDateFormat("HHmmss", Locale.US)
-        segs.forEachIndexed { i, seg ->
-            val name = id + "_" + String.format(Locale.US, "%02d", i + 1) + "_" + hms.format(Date(seg.start)) + ".m4a"
-            val f = File(clipDir, name)
-            if (seg.file.renameTo(f)) {
-                outbox.add(JSONObject().put("type", "clip").put("episodeId", id).put("name", name).put("file", f.path).put("mime", "audio/mp4"))
+        // First and last 5 minutes of barking. The last file is written on the encoder thread.
+        val queueClips = { files: List<AacWriter> ->
+            val hms = SimpleDateFormat("HHmmss", Locale.US)
+            files.forEachIndexed { i, w ->
+                val name = id + "_" + String.format(Locale.US, "%02d", i + 1) + "_" + hms.format(Date(w.startedAt)) + ".m4a"
+                val f = File(clipDir, name)
+                if (w.file.renameTo(f)) {
+                    outbox.add(JSONObject().put("type", "clip").put("episodeId", id).put("name", name).put("file", f.path).put("mime", "audio/mp4"))
+                }
             }
+            Live.log(if (files.isEmpty()) "No recording kept (under $START_BARK_SEC s of barking)" else "${files.size} clip(s) queued")
+            Live.queue = outbox.count()
+            upload()
         }
+        if (rec != null) rec.finish(queueClips) else queueClips(emptyList())
 
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ep.start))
         if (day != dayKey) {
@@ -457,10 +453,7 @@ class ListenerService : Service() {
         Live.todayEpisodes++
         if (ep.sustained) Live.todaySustained++
         Live.todayMinutes += ep.durationMin
-        Live.log(
-            String.format(Locale.US, "Episode %.1f min logged", ep.durationMin) +
-                if (segs.isEmpty()) " (no recording: under $START_BARK_SEC s of barking)" else ", ${segs.size} clip(s) queued"
-        )
+        Live.log(String.format(Locale.US, "Episode %.1f min logged", ep.durationMin))
         Live.queue = outbox.count()
         upload()
     }

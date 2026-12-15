@@ -11,8 +11,7 @@ import java.nio.ByteOrder
  * Encodes 16-bit mono PCM to an AAC .m4a file (32 kbps, about 1.2 MB per 5 minutes).
  * Android has no built-in MP3 encoder; AAC plays on iPhone, Windows, Chrome and in email.
  */
-class AacWriter(val file: File, private val sampleRate: Int) {
-    val startedAt: Long = System.currentTimeMillis()
+class AacWriter(val file: File, private val sampleRate: Int, val startedAt: Long = System.currentTimeMillis()) : ClipOut {
     private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
     private val muxer = MediaMuxer(file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     private val info = MediaCodec.BufferInfo()
@@ -30,7 +29,7 @@ class AacWriter(val file: File, private val sampleRate: Int) {
         codec.start()
     }
 
-    fun write(pcm: ShortArray, count: Int = pcm.size) {
+    override fun write(pcm: ShortArray, count: Int) {
         var off = 0
         var spins = 0
         while (off < count) {
@@ -52,7 +51,7 @@ class AacWriter(val file: File, private val sampleRate: Int) {
     }
 
     /** Finishes the file. Returns false (and deletes the file) if nothing was written. */
-    fun close(): Boolean {
+    override fun close(): Boolean {
         try {
             val idx = codec.dequeueInputBuffer(100_000)
             if (idx >= 0) {

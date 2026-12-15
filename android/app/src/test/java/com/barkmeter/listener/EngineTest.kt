@@ -79,19 +79,6 @@ class EngineTest {
     }
 
     @Test
-    fun keeperKeepsFirstAndLast() {
-        val k = ClipKeeper<String>()
-        k.begin()
-        assertNull(k.add("a"))
-        assertNull(k.add("b"))
-        assertEquals("b", k.add("c"))
-        assertEquals("c", k.add("d"))
-        assertEquals(listOf("a", "d"), k.end())
-        assertFalse(k.active)
-        assertEquals("x", k.add("x"))   // not active: caller deletes it
-    }
-
-    @Test
     fun scoreRejectsWhenOtherSoundLouder() {
         val r = BarkScore.score(listOf("Bark" to 0.6, "Speech" to 0.7, "Dog" to 0.9))
         assertEquals(0.0, r.bark, 0.0)
@@ -143,8 +130,8 @@ class BoostTest {
     private fun mutePattern(voices: List<Boolean>): List<Pair<Short, Boolean>> {
         val m = SpeechMute(4)
         val out = mutableListOf<Pair<Short, Boolean>>()
-        val sink = { p: ShortArray, n: Int, muted: Boolean -> assertEquals(4, n); out += p[0] to muted }
-        voices.forEachIndexed { i, v -> m.push(frameOf((i + 1).toShort()), 4, v, true, sink) }
+        val sink = SpeechMute.Out { p, n, muted, _, _ -> assertEquals(4, n); out += p[0] to muted }
+        voices.forEachIndexed { i, v -> m.push(frameOf((i + 1).toShort()), 4, v, true, false, i.toLong(), sink) }
         m.flush(sink)
         return out
     }
@@ -181,12 +168,70 @@ class BoostTest {
     fun framesOutsideARecordingAreNotWritten() {
         val m = SpeechMute(4)
         val out = mutableListOf<Short>()
-        val sink = { p: ShortArray, _: Int, _: Boolean -> out += p[0]; Unit }
-        m.push(frameOf(1), 4, false, false, sink)
-        m.push(frameOf(2), 4, false, true, sink)
-        m.push(frameOf(3), 4, false, true, sink)
+        val sink = SpeechMute.Out { p, _, _, _, _ -> out += p[0] }
+        m.push(frameOf(1), 4, false, false, false, 1, sink)
+        m.push(frameOf(2), 4, false, true, false, 2, sink)
+        m.push(frameOf(3), 4, false, true, false, 3, sink)
         m.flush(sink)
         m.flush(sink)   // a second flush must not write the frame twice
         assertEquals(listOf<Short>(2, 3), out)
+    }
+
+    /* ---------------------------------------------------------------- first / last 5 min of barking */
+
+    private class FakeClip(val index: Int, val startMs: Long) : ClipOut {
+        val frames = mutableListOf<Short>()
+        override fun write(pcm: ShortArray, count: Int) { frames += pcm[0] }
+        override fun close() = frames.isNotEmpty()
+    }
+
+    /** keep = frames per file; pattern chars: B = bark, q = quiet, | = recording stretch stopped. */
+    private fun record(pattern: String, keep: Int = 3, pad: Int = 1): List<FakeClip> {
+        val r = BarkRecorder(keep, pad, { i, t -> FakeClip(i, t) })
+        var n: Short = 0
+        for (c in pattern) when (c) {
+            '|' -> r.endStretch()
+            else -> { n++; r.frame(n.toLong(), ShortArray(2) { n }, 2, c == 'B') }
+        }
+        var out: List<FakeClip> = emptyList()
+        r.finish { out = it }
+        return out
+    }
+
+    @Test
+    fun shortEpisodeMakesOneFileWithoutQuietTail() {
+        val out = record("BBqqq|")          // frames 1..5; tail 3,4,5 dropped except 1 pad frame
+        assertEquals(1, out.size)
+        assertEquals(listOf<Short>(1, 2, 3), out[0].frames)
+    }
+
+    @Test
+    fun keepsFirstAndLastBarkingWithoutOverlap() {
+        // 8 bark frames, keep 3: first = 1,2,3; last = 7,8 + 1 pad frame (9); 4,5,6 dropped
+        val out = record("BBBBBBBBqqqq|")
+        assertEquals(2, out.size)
+        assertEquals(listOf<Short>(1, 2, 3), out[0].frames)
+        assertEquals(listOf<Short>(7, 8, 9), out[1].frames)
+        assertEquals(1, out[0].index); assertEquals(2, out[1].index)
+        assertEquals(7L, out[1].startMs)
+    }
+
+    @Test
+    fun lastFileNeverRepeatsTheFirst() {
+        val out = record("BBBBqq|")          // first = 1,2,3; last gets only 4 + pad 5
+        assertEquals(listOf<Short>(1, 2, 3), out[0].frames)
+        assertEquals(listOf<Short>(4, 5), out[1].frames)
+    }
+
+    @Test
+    fun quietInsideBarkingIsKept() {
+        val out = record("BqBqqB|", keep = 10)
+        assertEquals(listOf<Short>(1, 2, 3, 4, 5, 6), out[0].frames)
+    }
+
+    @Test
+    fun tailEndingInQuietIsTrimmedAtFinishToo() {
+        val out = record("BBqqqq", keep = 10)   // episode ends without a stretch stop
+        assertEquals(listOf<Short>(1, 2, 3), out[0].frames)
     }
 }

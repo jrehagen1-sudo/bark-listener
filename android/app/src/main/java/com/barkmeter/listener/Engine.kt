@@ -130,33 +130,98 @@ class RecGate(startSec: Int, stopSec: Int) {
     }
 }
 
-/** Keeps only the first and the last recording file of an episode. */
-class ClipKeeper<T> {
-    var active = false
-        private set
-    private var first: T? = null
-    private var last: T? = null
+/** One recording file. AacWriter implements it; tests use a fake. */
+interface ClipOut {
+    fun write(pcm: ShortArray, count: Int)
+    /** Finishes the file; false if nothing usable was written (the file is then gone). */
+    fun close(): Boolean
+}
 
-    fun begin() {
-        active = true; first = null; last = null
-    }
+/**
+ * Keeps two recordings per episode: the first 5 minutes of barking and the last 5 minutes of barking.
+ * Frames come in while a recording stretch is open (after the 10 s start rule). Quiet frames are held
+ * back and only kept if barking resumes, so a file never ends with the 30 s quiet tail (just [padFrames]
+ * of it). The last 5 minutes are kept in memory (about 10 MB) and written when the episode ends, without
+ * repeating anything already in the first file.
+ */
+class BarkRecorder<C : ClipOut>(
+    private val keepFrames: Int,
+    private val padFrames: Int,
+    /** Opens file 1 or 2; startMs is the time of its first frame. */
+    private val newFile: (index: Int, startMs: Long) -> C,
+    /** Runs the slow part (writing the last file) off the listening thread. */
+    private val background: (() -> Unit) -> Unit = { it() }
+) {
+    private class Frame(val t: Long, val pcm: ShortArray, val count: Int) { var seq = 0L }
 
-    /** Adds one finished recording file. Returns a file that is no longer kept (to delete), if any. */
-    fun add(seg: T): T? {
-        if (!active) return seg
-        if (first == null) {
-            first = seg; return null
+    private var first: C? = null
+    private var firstCount = 0
+    private var firstDone: C? = null
+    private var firstLastSeq = 0L
+    private var seq = 0L
+    private val ring = ArrayDeque<Frame>()
+    private val pending = ArrayList<Frame>()
+    private var finished = false
+
+    /** One frame inside a recording stretch. bark = the detector counted this frame as barking. */
+    fun frame(t: Long, pcm: ShortArray, count: Int, bark: Boolean) {
+        if (finished) return
+        val f = Frame(t, pcm.copyOf(count), count)
+        if (bark) {
+            pending.forEach { commit(it) }
+            pending.clear()
+            commit(f)
+        } else {
+            pending.add(f)
+            if (pending.size > 600) endStretch()   // safety: never hold more than ~10 min of quiet
         }
-        val dropped = last
-        last = seg
-        return dropped
     }
 
-    /** Returns the files to keep (first and last) and goes idle. */
-    fun end(): List<T> {
-        val keep = listOfNotNull(first, last)
-        active = false; first = null; last = null
-        return keep
+    /** The recording stretch stopped (30 s of quiet): drop the quiet tail except [padFrames]. */
+    fun endStretch() {
+        for (i in 0 until minOf(padFrames, pending.size)) commit(pending[i])
+        pending.clear()
+    }
+
+    /** Ends the episode. [done] gets the kept files (first, then last), possibly on another thread. */
+    fun finish(done: (List<C>) -> Unit) {
+        if (finished) return
+        endStretch()
+        finished = true
+        val kept = ArrayList<C>()
+        first?.let { if (it.close()) kept.add(it) }
+        first = null
+        firstDone?.let { kept.add(it) }
+        val tail = if (firstDone != null) ring.filter { it.seq > firstLastSeq } else emptyList()
+        ring.clear()
+        if (tail.isEmpty()) {
+            done(kept); return
+        }
+        background {
+            try {
+                val last = newFile(2, tail[0].t)
+                tail.forEach { last.write(it.pcm, it.count) }
+                if (last.close()) kept.add(last)
+            } catch (_: Exception) {
+            }
+            done(kept)
+        }
+    }
+
+    private fun commit(f: Frame) {
+        f.seq = ++seq
+        if (firstDone == null) {
+            val out = first ?: newFile(1, f.t).also { first = it }
+            out.write(f.pcm, f.count)
+            if (++firstCount >= keepFrames) {
+                first = null
+                if (out.close()) firstDone = out
+                firstLastSeq = f.seq
+                if (firstDone == null) firstCount = 0   // file failed: start another first file
+            }
+        }
+        ring.addLast(f)
+        while (ring.size > keepFrames) ring.removeFirst()
     }
 }
 
@@ -193,13 +258,19 @@ object Voice {
 /**
  * Holds each recorded frame back by one frame so a voice heard in the frame before or after also
  * mutes it (speech that starts or ends between frames is not kept). push() hands the held frame to
- * [out] as (samples, muted) when it belonged to a recording, then holds the new frame.
+ * [out] as (samples, count, muted, bark, time) when it belonged to a recording, then holds the new frame.
  */
 class SpeechMute(frame: Int) {
+    fun interface Out {
+        fun frame(pcm: ShortArray, count: Int, muted: Boolean, bark: Boolean, t: Long)
+    }
+
     private val held = ShortArray(frame)
     private var heldCount = 0
     private var heldVoice = false
     private var heldWritable = false
+    private var heldBark = false
+    private var heldT = 0L
     private var prevVoice = false
     var mutedFrames = 0L
         private set
@@ -209,25 +280,27 @@ class SpeechMute(frame: Int) {
     }
 
     /** voice = a voice was heard in [pcm]; writable = this frame belongs to an open recording. */
-    fun push(pcm: ShortArray, count: Int, voice: Boolean, writable: Boolean, out: (ShortArray, Int, Boolean) -> Unit) {
+    fun push(pcm: ShortArray, count: Int, voice: Boolean, writable: Boolean, bark: Boolean, t: Long, out: Out) {
         emit(prevVoice || heldVoice || voice, out)
         prevVoice = heldVoice
         System.arraycopy(pcm, 0, held, 0, count)
         heldCount = count
         heldVoice = voice
         heldWritable = writable
+        heldBark = bark
+        heldT = t
     }
 
-    /** Hands over the held frame now (before a recording file closes). */
-    fun flush(out: (ShortArray, Int, Boolean) -> Unit) = emit(prevVoice || heldVoice, out)
+    /** Hands over the held frame now (before a recording stretch or episode ends). */
+    fun flush(out: Out) = emit(prevVoice || heldVoice, out)
 
-    private fun emit(mute: Boolean, out: (ShortArray, Int, Boolean) -> Unit) {
+    private fun emit(mute: Boolean, out: Out) {
         if (!heldWritable || heldCount == 0) return
         heldWritable = false
         if (mute) {
             java.util.Arrays.fill(held, 0, heldCount, 0.toShort()); mutedFrames++
         }
-        out(held, heldCount, mute)
+        out.frame(held, heldCount, mute, heldBark, heldT)
     }
 }
 
