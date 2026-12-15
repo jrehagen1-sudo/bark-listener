@@ -4,7 +4,7 @@
  *   /            app page: sign in, My log, Feedback, Admin (owner)
  *   /listener    the Listener page (index.html), wired to /api/rpc
  *   /api/...     JSON API (cookie sign-in)
- *   cron         every 5 min: two-way sync with the Google Sheet + Drive through Apps Script
+ *   cron         every 5 min: merges StickC clip parts (Google Sheet + Drive sync is turned off: GOOGLE_SYNC)
  *
  *   /auth/google      "Sign in with Google" (approved emails only; set on the Admin tab)
  *   /api/stick/hello, /api/stick/clip   Bark Stick (M5StickC) check-in and 10 s WAV uploads
@@ -27,6 +27,8 @@ const MAX_TESTERS = 60;
 const CLIP_SYNC_START = Date.parse('2026-11-01T00:00:00Z');
 // Built by .github/workflows/android.yml and attached to the "android" release.
 const ANDROID_APK_URL = 'https://github.com/jrehagen1-sudo/bark-listener/releases/download/android/BarkMeter.apk';
+// Off (Dec 2026): everything stays on Cloudflare only. The sync code is kept in case it is wanted again.
+const GOOGLE_SYNC = false;
 const CLIPS_PER_RUN = 2;         // each direction, keeps each sync run small
 const ROWS_PER_PUSH = 200;
 
@@ -111,7 +113,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(mergeStaleStickParts(env).catch(() => {}).then(() => runSync(env)));
+    ctx.waitUntil(mergeStaleStickParts(env).catch(() => {}).then(() => (GOOGLE_SYNC ? runSync(env) : null)));
   }
 };
 
@@ -683,7 +685,14 @@ async function handleApi(req, env, ctx, url) {
       .bind(String(body.status || 'New').slice(0, 30), String(body.reply || '').slice(0, 4000), Date.now(), String(body.id)).run();
     return okRes(true);
   }
-  if (p === '/api/admin/sync' && method === 'POST') return okRes(await runSync(env));
+  if (p === '/api/admin/sync' && method === 'POST') {
+    if (!GOOGLE_SYNC) return errRes('Google Sheets sync is turned off.');
+    return okRes(await runSync(env));
+  }
+  if (p === '/api/admin/reset' && method === 'POST') {
+    if (body.confirm !== 'ERASE') return errRes('Type ERASE to confirm.');
+    return okRes(await eraseAllData(env));
+  }
   if (p === '/api/admin/mail-test' && method === 'POST') {
     const err = await sendMail(env, me.email, 'BarkMeter mail test from Cloudflare', 'If you can read this, tester emails work.');
     return err ? errRes('Mail test failed: ' + err) : okRes(true);
@@ -1040,6 +1049,41 @@ async function gas(env, action, payload) {
   try { j = JSON.parse(text); } catch (e) { throw new Error(`Apps Script ${action}: unexpected reply (HTTP ${res.status})`); }
   if (!j.ok) throw new Error(`Apps Script ${action}: ${j.error}`);
   return j.result;
+}
+
+/**
+ * Back to day one: deletes every episode, listening session, feedback item and audio clip for all users
+ * (Cloudflare D1 + R2), and asks Apps Script to clear the same rows in the Google Sheet and trash the
+ * Drive clips. Accounts, approved emails, settings, linked devices and tester requests are kept.
+ */
+async function eraseAllData(env) {
+  await ensureSchema(env);
+  const out = { r2Deleted: 0, r2More: false, google: null };
+  // Audio in R2 (each list returns up to 1000 keys; stop early to stay inside the request limits).
+  for (let i = 0; i < 20; i++) {
+    const list = await env.CLIPS.list({ limit: 1000 });
+    const keys = list.objects.map((o) => o.key);
+    if (keys.length) { await env.CLIPS.delete(keys); out.r2Deleted += keys.length; }
+    if (!list.truncated) break;
+    if (i === 19) out.r2More = true;
+  }
+  const counts = await env.DB.prepare(
+    `SELECT (SELECT COUNT(*) FROM episodes) AS episodes, (SELECT COUNT(*) FROM clips) AS clips,
+            (SELECT COUNT(*) FROM listen_sessions) AS sessions, (SELECT COUNT(*) FROM feedback) AS feedback`
+  ).first();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM clips'),
+    env.DB.prepare('DELETE FROM episodes'),
+    env.DB.prepare('DELETE FROM listen_sessions'),
+    env.DB.prepare('DELETE FROM feedback'),
+    env.DB.prepare('UPDATE sticks SET session_id = NULL'),
+    env.DB.prepare(`DELETE FROM meta WHERE k IN ('pull_since', 'clip_since', 'sync_status')`)
+  ]);
+  Object.assign(out, counts);
+  if (env.APPS_SCRIPT_URL && env.APPS_SCRIPT_KEY) {
+    try { out.google = await gas(env, 'resetData', {}); } catch (e) { out.googleError = String(e && e.message || e); }
+  }
+  return out;
 }
 
 let syncRunning = false;

@@ -5,8 +5,9 @@
   Changes pushed to `main` deploy automatically through `.github/workflows/deploy-apps-script.yml`
   (updates the existing web app deployment, so the URL never changes).
 - `src/worker.js`, `cf/app.html`, `wrangler.jsonc` — the Cloudflare demo (demo2) for testers:
-  sign-in, per-user logs in D1, clips in R2, feedback, and a two-way sync with the Google Sheet and
-  Drive every 5 minutes. Deployed by Cloudflare Workers Builds on every push to `main`.
+  sign-in, per-user logs in D1, clips in R2, feedback. The two-way Google Sheet/Drive sync is turned off
+  (`GOOGLE_SYNC` in the Worker); the Admin tab has "Erase all data" to reset every tester to day one.
+  Deployed by Cloudflare Workers Builds on every push to `main`.
   Needs two Worker secrets: `APPS_SCRIPT_URL` and `APPS_SCRIPT_KEY`.
   Testers sign in with Google (approved emails are set on the Admin tab); this needs the Worker secrets
   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, with `https://app.barkmeter.com/auth/google/callback`

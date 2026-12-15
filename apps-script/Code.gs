@@ -120,6 +120,7 @@ function doPost(e) {
       case 'syncClipList': out = syncClipList_(Number(req.since) || 0); break;
       case 'syncClipGet':  out = syncClipGet_(req.fileId); break;
       case 'syncClipUp':   out = syncClipUp_(req); break;
+      case 'resetData':    out = resetData_(); break;
       default: throw new Error('Unknown action: ' + req.action);
     }
     out = { ok: true, result: out };
@@ -726,3 +727,39 @@ function syncClipUp_(req) {
   });
   return { fileId: file.getId() };
 }
+
+/**
+ * Erases all logged data (owner + testers): clears the episode, session and feedback rows (headers,
+ * settings and the Testers tab stay) and moves every recorded clip folder to the Drive trash.
+ * Called once by the Cloudflare admin "Erase all data" button. Returns counts; call again if `more`.
+ */
+function resetData_() {
+  const t0 = Date.now();
+  const store = getStore_();
+  const out = { rows: 0, folders: 0, more: false };
+  withLock_(function () {
+    [SHEET_EPISODES, SHEET_SESSIONS, SHEET_T_EPISODES, SHEET_T_SESSIONS, SHEET_FEEDBACK].forEach(function (name) {
+      const sh = store.ss.getSheetByName(name);
+      if (!sh || sh.getLastRow() < 2) return;
+      out.rows += sh.getLastRow() - 1;
+      sh.getRange(2, 1, sh.getLastRow() - 1, sh.getMaxColumns()).clearContent();
+    });
+  });
+  // Owner clips live in <folder>/<episode>/, tester clips in <tester root>/<email>/<episode>/.
+  [store.folder, getTesterRoot_()].forEach(function (root) {
+    const it = root.getFolders();
+    while (it.hasNext()) {
+      if (Date.now() - t0 > 240000) { out.more = true; return; }
+      it.next().setTrashed(true);
+      out.folders++;
+    }
+    const files = root.getFiles();
+    while (files.hasNext()) {
+      if (Date.now() - t0 > 240000) { out.more = true; return; }
+      files.next().setTrashed(true);
+      out.folders++;
+    }
+  });
+  return out;
+}
+

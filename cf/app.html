@@ -155,9 +155,10 @@
     <label style="margin-top:16px">Backup password (for email sign-in)</label>
     <div class="row" style="flex-wrap:nowrap"><input id="newPass" type="password" autocomplete="new-password" placeholder="At least 8 characters"><button class="ghost" id="newPassBtn">Set</button></div>
 
-    <h2 style="margin-top:18px">Sync with Google Sheets</h2>
+    <h2 style="margin-top:18px">Data</h2>
     <div id="syncInfo" class="sub"></div>
-    <div style="margin-top:8px"><button class="ghost" id="syncBtn">Sync now</button></div>
+    <div class="sub" style="margin-top:8px">Erase all data deletes every episode, audio clip, listening session and feedback item for all testers (Cloudflare and the Google Sheet/Drive). Accounts, approved emails, settings and linked devices stay. It can't be undone.</div>
+    <div style="margin-top:8px"><button class="ghost" id="eraseBtn">Erase all data…</button></div>
 
     <h2 style="margin-top:18px">Testers</h2>
     <table><tbody id="userRows"></tbody></table>
@@ -363,12 +364,10 @@
       $('secretWarn').textContent = (miss.length ? 'Sync is off until you add these secrets in Cloudflare: ' + miss.join(', ') + '. ' : '')
         + (d.secrets.google ? '' : 'Google sign-in is off until you add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Cloudflare.');
       const s = d.sync || {};
-      $('syncInfo').replaceChildren(...[
-        el('div', {}, s.at ? 'Last sync: ' + fmtDT(s.at) + (s.ok ? ' ✓' : ' — problem') : 'Not synced yet (runs every 5 minutes).'),
-        s.error ? el('div', { class: 'msg' }, s.error) : null,
-        s.clipError ? el('div', { class: 'msg' }, 'Clip: ' + s.clipError) : null,
-        el('div', {}, d.counts.episodes + ' episodes · ' + d.counts.clips + ' clips on Cloudflare'),
-        el('div', {}, 'Waiting to go to Google: ' + d.counts.rows_waiting + ' rows, ' + d.counts.clips_waiting + ' clips')].filter(Boolean));
+      void s;
+      $('syncInfo').replaceChildren(
+        el('div', {}, 'Google Sheets sync is off: everything is stored on Cloudflare only.'),
+        el('div', {}, d.counts.episodes + ' episodes · ' + d.counts.clips + ' clips on Cloudflare'));
       $('userRows').replaceChildren(...d.users.map((u) => {
         const t = el('button', { class: 'ghost', style: 'padding:6px 10px' }, u.active ? 'Turn off' : 'Turn on');
         t.onclick = async () => { await api('/api/admin/user', { email: u.email, active: !u.active }); loadAdmin(); };
@@ -446,10 +445,19 @@
     } catch (e) { alert(e.message); }
     $('newPassBtn').disabled = false;
   };
-  $('syncBtn').onclick = async () => {
-    $('syncBtn').disabled = true; $('syncBtn').textContent = 'Syncing…';
-    try { await api('/api/admin/sync', {}); } catch (e) { alert(e.message); }
-    $('syncBtn').disabled = false; $('syncBtn').textContent = 'Sync now';
+  $('eraseBtn').onclick = async () => {
+    const typed = prompt('This deletes ALL episodes, audio, sessions and feedback for every tester, on Cloudflare and in Google. It cannot be undone.\n\nType ERASE to confirm:');
+    if (typed !== 'ERASE') return;
+    $('eraseBtn').disabled = true; $('eraseBtn').textContent = 'Erasing…';
+    try {
+      const r = await api('/api/admin/reset', { confirm: 'ERASE' });
+      const g = r.google;
+      alert('Erased: ' + r.episodes + ' episodes, ' + r.clips + ' clip records, ' + r.r2Deleted + ' audio files, '
+        + r.sessions + ' sessions, ' + r.feedback + ' feedback items.\n'
+        + (g ? 'Google: ' + g.rows + ' Sheet rows cleared, ' + g.folders + ' Drive clip folders trashed.' + (g.more ? ' More left: tap Erase again.' : '')
+             : 'Google: ' + (r.googleError || 'not connected')) + (r.r2More ? '\nMore audio left on Cloudflare: tap Erase again.' : ''));
+    } catch (e) { alert(e.message); }
+    $('eraseBtn').disabled = false; $('eraseBtn').textContent = 'Erase all data…';
     loadAdmin();
   };
 
