@@ -134,4 +134,59 @@ class BoostTest {
     fun silenceUnchanged() {
         assertEquals(1.0, Boost.apply(FloatArray(5)), 0.0)
     }
+
+    /* ---------------------------------------------------------------- voice muting */
+
+    private fun frameOf(v: Short) = ShortArray(4) { v }
+
+    /** Pushes frames (value, voice) all inside a recording; returns (value written, muted) per frame. */
+    private fun mutePattern(voices: List<Boolean>): List<Pair<Short, Boolean>> {
+        val m = SpeechMute(4)
+        val out = mutableListOf<Pair<Short, Boolean>>()
+        val sink = { p: ShortArray, n: Int, muted: Boolean -> assertEquals(4, n); out += p[0] to muted }
+        voices.forEachIndexed { i, v -> m.push(frameOf((i + 1).toShort()), 4, v, true, sink) }
+        m.flush(sink)
+        return out
+    }
+
+    @Test
+    fun voiceHeardMatchesSpeechLabelsOnly() {
+        assertTrue(Voice.heard(listOf("Bark" to 0.8, "Speech" to 0.3)))
+        assertTrue(Voice.heard(listOf("Conversation" to 0.12)))
+        assertFalse(Voice.heard(listOf("Bark" to 0.9, "Dog" to 0.7, "Speech" to 0.05)))
+        assertFalse(Voice.heard(listOf("Music" to 0.9, "Vehicle" to 0.5)))
+    }
+
+    @Test
+    fun quietFramesPassThroughInOrder() {
+        val out = mutePattern(List(4) { false })
+        assertEquals(listOf<Short>(1, 2, 3, 4), out.map { it.first })
+        assertTrue(out.none { it.second })
+    }
+
+    @Test
+    fun voiceMutesItsFrameAndBothNeighbours() {
+        val out = mutePattern(listOf(false, false, true, false, false))
+        assertEquals(listOf(false, true, true, true, false), out.map { it.second })
+        assertEquals(listOf<Short>(1, 0, 0, 0, 5), out.map { it.first })
+    }
+
+    @Test
+    fun voiceInLastFrameMutesItOnFlush() {
+        val out = mutePattern(listOf(false, false, true))
+        assertEquals(listOf(false, true, true), out.map { it.second })
+    }
+
+    @Test
+    fun framesOutsideARecordingAreNotWritten() {
+        val m = SpeechMute(4)
+        val out = mutableListOf<Short>()
+        val sink = { p: ShortArray, _: Int, _: Boolean -> out += p[0]; Unit }
+        m.push(frameOf(1), 4, false, false, sink)
+        m.push(frameOf(2), 4, false, true, sink)
+        m.push(frameOf(3), 4, false, true, sink)
+        m.flush(sink)
+        m.flush(sink)   // a second flush must not write the frame twice
+        assertEquals(listOf<Short>(2, 3), out)
+    }
 }

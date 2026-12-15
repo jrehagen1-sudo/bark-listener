@@ -161,6 +161,77 @@ class ClipKeeper<T> {
 }
 
 /**
+ * Human-voice check for one frame. Recordings must never keep people talking (California requires
+ * every party's consent to record a confidential conversation), so any frame where the detector hears
+ * a voice is muted in the recording. The threshold is low on purpose: muting a bark is cheaper than
+ * keeping a sentence.
+ */
+object Voice {
+    const val THRESHOLD = 0.10
+
+    private val VOICE_LABELS = setOf(
+        "Speech", "Male speech, man speaking", "Female speech, woman speaking", "Child speech, kid speaking",
+        "Conversation", "Narration, monologue", "Babbling", "Speech synthesizer", "Whispering",
+        "Shout", "Bellow", "Yell", "Children shouting", "Screaming", "Whoop",
+        "Singing", "Male singing", "Female singing", "Child singing", "Choir", "Rapping", "Humming",
+        "Chant", "Laughter", "Giggle", "Chuckle, chortle", "Crying, sobbing"
+    )
+
+    /** Highest voice score in the frame and its label. */
+    fun score(categories: List<Pair<String, Double>>): Pair<Double, String> {
+        var best = 0.0
+        var name = ""
+        for ((n, s) in categories) if (n in VOICE_LABELS && s > best) {
+            best = s; name = n
+        }
+        return best to name
+    }
+
+    fun heard(categories: List<Pair<String, Double>>): Boolean = score(categories).first >= THRESHOLD
+}
+
+/**
+ * Holds each recorded frame back by one frame so a voice heard in the frame before or after also
+ * mutes it (speech that starts or ends between frames is not kept). push() hands the held frame to
+ * [out] as (samples, muted) when it belonged to a recording, then holds the new frame.
+ */
+class SpeechMute(frame: Int) {
+    private val held = ShortArray(frame)
+    private var heldCount = 0
+    private var heldVoice = false
+    private var heldWritable = false
+    private var prevVoice = false
+    var mutedFrames = 0L
+        private set
+
+    fun reset() {
+        heldCount = 0; heldVoice = false; heldWritable = false; prevVoice = false
+    }
+
+    /** voice = a voice was heard in [pcm]; writable = this frame belongs to an open recording. */
+    fun push(pcm: ShortArray, count: Int, voice: Boolean, writable: Boolean, out: (ShortArray, Int, Boolean) -> Unit) {
+        emit(prevVoice || heldVoice || voice, out)
+        prevVoice = heldVoice
+        System.arraycopy(pcm, 0, held, 0, count)
+        heldCount = count
+        heldVoice = voice
+        heldWritable = writable
+    }
+
+    /** Hands over the held frame now (before a recording file closes). */
+    fun flush(out: (ShortArray, Int, Boolean) -> Unit) = emit(prevVoice || heldVoice, out)
+
+    private fun emit(mute: Boolean, out: (ShortArray, Int, Boolean) -> Unit) {
+        if (!heldWritable || heldCount == 0) return
+        heldWritable = false
+        if (mute) {
+            java.util.Arrays.fill(held, 0, heldCount, 0.toShort()); mutedFrames++
+        }
+        out(held, heldCount, mute)
+    }
+}
+
+/**
  * Volume boost for the detector: raises quiet frames so their loudest point reaches about half of
  * full scale, by at most maxGain (20x = 26 dB) so background hiss is not blown up.
  * Changes [samples] in place and returns the gain used.
