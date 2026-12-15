@@ -79,7 +79,7 @@ export default {
     const url = new URL(req.url);
     const p = url.pathname;
     try {
-      if (p === '/api/stick/hello' || p === '/api/stick/clip') {
+      if (p === '/api/stick/hello' || p === '/api/stick/clip' || p === '/api/stick/firmware') {
         await ensureSchema(env);
         return await handleStickDevice(req, env, url, ctx);
       }
@@ -315,6 +315,11 @@ async function stickOwner(env, row) {
 }
 
 async function handleStickDevice(req, env, url, ctx) {
+  if (url.pathname === '/api/stick/firmware') {
+    const a = await stickAuth(req, env, url);
+    if (a.err) return a.err;
+    return stickFirmwareFile(env);
+  }
   if (req.method !== 'POST') return errRes('POST only', 405);
   const a = await stickAuth(req, env, url);
   if (a.err) return a.err;
@@ -336,7 +341,8 @@ async function handleStickDevice(req, env, url, ctx) {
       }
     }
     await env.DB.prepare('UPDATE sticks SET last_seen = ?, session_id = ? WHERE code = ?').bind(now, sessionId, row.code).run();
-    return okRes({ code: row.code, linked: !!owner, name: row.name });
+    const fw = await stickFirmwareInfo(env);
+    return okRes({ code: row.code, linked: !!owner, name: row.name, fw: fw.v || 0, fwSize: fw.size || 0, fwSha: fw.sha || '' });
   }
 
   // ---- clip upload / end of recording
@@ -447,6 +453,37 @@ async function voiceCheck(env, key, bytes) {
   }
   await env.DB.prepare("UPDATE clips SET mime = 'audio/wav' WHERE key = ?").bind(key).run();
   return ranges.length > 0;
+}
+
+/* ---- Stick self-update: newest build from the GitHub "stick" release (notes: "Version N sha256 HEX size S") */
+const STICK_RELEASE_API = 'https://api.github.com/repos/jrehagen1-sudo/bark-listener/releases/tags/stick';
+
+async function stickFirmwareInfo(env) {
+  let fw = {};
+  try { fw = JSON.parse(await getMeta(env, 'stick_fw', '{}')); } catch (e) {}
+  if (fw.at && Date.now() - fw.at < 15 * 60000) return fw;
+  try {
+    const r = await fetch(STICK_RELEASE_API, { headers: { 'user-agent': 'barkmeter-worker', accept: 'application/vnd.github+json' } });
+    if (r.ok) {
+      const j = await r.json();
+      const m = /Version (\d+) sha256 ([0-9a-f]{64}) size (\d+)/.exec(j.body || '');
+      const asset = (j.assets || []).find((x) => x.name === 'BarkStick.bin');
+      if (m && asset) fw = { v: +m[1], sha: m[2], size: +m[3], url: asset.browser_download_url };
+    }
+  } catch (e) {}
+  fw.at = Date.now();
+  await setMeta(env, 'stick_fw', JSON.stringify(fw));
+  return fw;
+}
+
+async function stickFirmwareFile(env) {
+  const fw = await stickFirmwareInfo(env);
+  if (!fw.url) return new Response('No firmware', { status: 404 });
+  const r = await fetch(fw.url, { headers: { 'user-agent': 'barkmeter-worker' } });
+  if (!r.ok) return new Response('Firmware download failed', { status: 502 });
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  if (bytes.length !== fw.size) return new Response('Firmware size mismatch', { status: 502 });
+  return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length) } });
 }
 
 /** "part-<clip>-NN.wav" -> { clip, n } */

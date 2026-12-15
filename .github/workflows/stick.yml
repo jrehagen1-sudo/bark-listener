@@ -1,0 +1,62 @@
+# Builds the Bark Stick firmware (M5StickC Plus) and attaches it to the "stick" release.
+# Sticks running a build with the updater check in every 5 minutes and install a newer
+# version by themselves (app.barkmeter.com serves it at /api/stick/firmware).
+name: Stick firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'stick/**'
+      - '.github/workflows/stick.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stick
+  cancel-in-progress: true
+
+env:
+  BOARDS_URL: https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json
+  FQBN: m5stack:esp32:m5stack_stickc_plus
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install arduino-cli, the M5Stack boards and libraries
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=$HOME/bin sh
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/bin:$PATH"
+          arduino-cli config init --overwrite --additional-urls "$BOARDS_URL"
+          arduino-cli core update-index
+          arduino-cli core install m5stack:esp32
+          arduino-cli lib install M5Unified M5GFX
+          arduino-cli board listall | grep -i stick || true
+          arduino-cli board details -b "$FQBN" | grep -iE "PartitionScheme|partition" || true
+
+      - name: Build
+        run: |
+          mkdir -p out
+          arduino-cli compile -b "$FQBN" --board-options PartitionScheme=min_spiffs \
+            --build-property "compiler.cpp.extra_flags=-DFW_VERSION=${{ github.run_number }}" \
+            --output-dir out stick/BarkListener
+          ls -l out
+          cp out/BarkListener.ino.bin BarkStick.bin
+
+      - name: Publish to the "stick" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA=$(sha256sum BarkStick.bin | cut -d' ' -f1)
+          SIZE=$(stat -c %s BarkStick.bin)
+          if ! gh release view stick >/dev/null 2>&1; then
+            gh release create stick --title "Bark Stick firmware" --notes "Newest Bark Stick firmware." --latest=false
+          fi
+          gh release upload stick BarkStick.bin --clobber
+          gh release edit stick --notes "Version ${{ github.run_number }} sha256 $SHA size $SIZE, built from ${GITHUB_SHA::7}."

@@ -40,6 +40,12 @@
     The screen turns off after the "Screen" timeout; any button wakes it.
     Sensitivity and screen timeout can also be set from the PC page.
 
+  Updates
+    Every check-in the website says which firmware is newest. When the Stick is
+    not recording it downloads it (certificate checked, SHA-256 checked), installs
+    it and restarts (about a minute). If anything fails it keeps the old version.
+    Arduino IDE: Tools > Partition Scheme > "Minimal SPIFFS (1.9MB APP with OTA)".
+
   PC view
     On the same Wi-Fi, open  http://barklistener.local  in a browser
     (or http://<IP shown on the info screen>).
@@ -56,6 +62,16 @@
 #include <time.h>
 #include <math.h>
 #include <string.h>
+#include <HTTPClient.h>
+#include <Update.h>
+#include <mbedtls/md.h>
+#include "update_roots.h"
+
+// Firmware version: GitHub builds set the build number; a build from the Arduino IDE is 0,
+// so a Stick flashed by hand updates itself to the newest GitHub build at its next check-in.
+#ifndef FW_VERSION
+#define FW_VERSION 0
+#endif
 
 // ====================== SETTINGS ======================
 const char* UPLOAD_HOST = "app.barkmeter.com";       // Bark Meter website
@@ -304,10 +320,96 @@ int finishPost(String* body = nullptr) {
   return code;
 }
 
+// ---------- self-update ----------
+volatile bool otaNow = false;
+static long     fwLatest = 0;
+static long     fwSize = 0;
+static char     fwSha[65] = "";
+static uint32_t lastOtaTry = 0;
+
+long jsonNum(const String& b, const char* key) {
+  int i = b.indexOf(key);
+  return i < 0 ? 0 : b.substring(i + strlen(key)).toInt();
+}
+
+// Check-in reply: ..."fw":12,"fwSize":1234567,"fwSha":"abc..."
+void readFirmwareInfo(const String& b) {
+  fwLatest = jsonNum(b, "\"fw\":");
+  fwSize = jsonNum(b, "\"fwSize\":");
+  int i = b.indexOf("\"fwSha\":\"");
+  if (i >= 0 && b.length() >= (unsigned)(i + 9 + 64)) b.substring(i + 9, i + 9 + 64).toCharArray(fwSha, sizeof(fwSha));
+  else fwSha[0] = 0;
+}
+
+bool updateDue() {
+  return fwLatest > FW_VERSION && fwSize > 0 && fwSha[0] && !recording &&
+         (lastOtaTry == 0 || millis() - lastOtaTry > 3600000UL);   // retry at most once an hour
+}
+
+// Downloads and installs the newest firmware, then restarts. Returns false (old version kept) on any problem.
+bool doUpdate() {
+  lastOtaTry = millis();
+  otaNow = true;
+  Serial.printf("Update: %d -> %ld (%ld bytes)\n", (int)FW_VERSION, fwLatest, fwSize);
+  bool ok = false;
+  WiFiClientSecure c;
+  c.setCACert(UPDATE_ROOTS);          // real certificate check for code downloads
+  HTTPClient http;
+  http.setTimeout(20000);
+  char url[128];
+  snprintf(url, sizeof(url), "https://%s/api/stick/firmware?code=%s", UPLOAD_HOST, devCode);
+  if (http.begin(c, url)) {
+    http.addHeader("Authorization", String("Bearer ") + devKey);
+    int code = http.GET();
+    long len = http.getSize();
+    if (code == 200 && len == fwSize && Update.begin(len)) {
+      mbedtls_md_context_t md;
+      mbedtls_md_init(&md);
+      mbedtls_md_setup(&md, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
+      mbedtls_md_starts(&md);
+      WiFiClient* s = http.getStreamPtr();
+      static uint8_t buf[1024];
+      long left = len;
+      uint32_t t0 = millis(), lastData = millis();
+      while (left > 0 && millis() - t0 < 300000UL && millis() - lastData < 30000UL) {
+        size_t av = s->available();
+        if (!av) { delay(5); continue; }
+        size_t want = av < sizeof(buf) ? av : sizeof(buf);
+        if ((long)want > left) want = left;
+        int n = s->readBytes(buf, want);
+        if (n <= 0) break;
+        lastData = millis();
+        mbedtls_md_update(&md, buf, n);
+        if (Update.write(buf, n) != (size_t)n) break;
+        left -= n;
+      }
+      uint8_t dig[32];
+      mbedtls_md_finish(&md, dig);
+      mbedtls_md_free(&md);
+      char hex[65];
+      for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", dig[i]);
+      if (left == 0 && strcmp(hex, fwSha) == 0 && Update.end(true)) ok = true;
+      else { Serial.println("Update: download or checksum failed"); Update.abort(); }
+    } else {
+      Serial.printf("Update: HTTP %d, size %ld\n", code, len);
+    }
+    http.end();
+  }
+  otaNow = false;
+  if (ok) {
+    Serial.println("Update installed, restarting");
+    delay(500);
+    ESP.restart();
+  }
+  return ok;
+}
+
 void sayHello() {
   lastHelloMs = millis();
   if (WiFi.status() != WL_CONNECTED) return;
-  if (!openPost("/api/stick/hello", "v=1", "text/plain", 0)) {
+  char hq[16];
+  snprintf(hq, sizeof(hq), "v=%d", (int)FW_VERSION);
+  if (!openPost("/api/stick/hello", hq, "text/plain", 0)) {
     lastHelloCode = -2;
     Serial.printf("Check-in: could not connect, free memory %u\n", (unsigned)ESP.getFreeHeap());
     return;
@@ -320,6 +422,7 @@ void sayHello() {
     everCheckedIn = true;
     keyError = false;
     linked = body.indexOf("\"linked\":true") >= 0;
+    readFirmwareInfo(body);
   } else if (code == 403) {
     keyError = true;
     linked = false;
@@ -398,6 +501,7 @@ void uploadTask(void*) {
     // Check in every 5 min (every 20 s until linked), between files.
     uint32_t every = linked ? 300000 : 20000;
     if (!segOpen && (lastHelloMs == 0 || millis() - lastHelloMs > every)) sayHello();
+    if (!segOpen && updateDue()) doUpdate();
     if (xQueueReceive(dataQ, &b, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
     if (segOpen && (b->clipNo != segClip || b->part != segPart)) endSegment(false, 0, 0);
     if (!segOpen) beginSegment(b);
@@ -432,6 +536,7 @@ int dbToY(float db) {
 
 const char* statusWord(uint16_t* color, uint32_t* secs) {
   uint32_t now = millis();
+  if (otaNow)     { *color = TFT_CYAN;   *secs = 0; return "UPDATING"; }
   if (recording)  { *color = TFT_RED;    *secs = (now - recStartMs) / 1000; return "RECORDING"; }
   if (barkActive) { *color = TFT_YELLOW; *secs = (now - runStartMs) / 1000; return "BARKING"; }
   *color = TFT_GREEN; *secs = 0; return "LISTENING";
@@ -562,7 +667,7 @@ void drawInfo() {
   pageLine(1, st, c);
   pageLine(2, wifi ? "IP " + WiFi.localIP().toString() : wifiSsid, TFT_WHITE);
   pageLine(3, "Up " + String((unsigned long)upOk) + "   Fail " + String((unsigned long)upFail), TFT_WHITE);
-  pageLine(4, "Battery " + String((int)M5.Power.getBatteryLevel()) + "%", TFT_WHITE);
+  pageLine(4, "Battery " + String((int)M5.Power.getBatteryLevel()) + "%   v" + String((int)FW_VERSION), TFT_WHITE);
 }
 
 void drawSensitivity() {
