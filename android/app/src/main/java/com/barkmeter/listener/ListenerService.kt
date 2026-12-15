@@ -191,6 +191,8 @@ class ListenerService : Service() {
     private var engine: BarkEngine? = null
     private val keeper = ClipKeeper<Seg>()
     private val gate = RecGate(START_BARK_SEC, STOP_QUIET_SEC)
+    private val mute = SpeechMute(FRAME)
+    private var voiceLogged = false
     private var writer: AacWriter? = null
     private var episodeId: String? = null
     private val clipDir by lazy { File(filesDir, "clips").apply { mkdirs() } }
@@ -234,6 +236,8 @@ class ListenerService : Service() {
             cfg.minBarks = max(MIN_BARK_FRAMES, cfg.minBarks)
             engine = BarkEngine(cfg, { t -> onEpisodeStart(t) }, { ep -> onEpisodeEnd(ep) })
             gate.reset()
+            mute.reset()
+            voiceLogged = false
 
             val startedAt = System.currentTimeMillis()
             val since = "Since " + SimpleDateFormat("h:mm a", Locale.US).format(Date(startedAt))
@@ -276,8 +280,6 @@ class ListenerService : Service() {
                     Live.log("Microphone silent for 1 minute")
                 } else if (silentFrames == 0 && Live.problem.startsWith("The microphone")) Live.problem = ""
 
-                try { writer?.write(pcm, FRAME) } catch (e: Exception) { Live.log("Recording error: " + e.message) }
-
                 // Turn quiet sound up for the detector only (the recording and the dB level are unchanged).
                 Live.gain = if (prefs.boost) Boost.apply(floats) else 1.0
 
@@ -290,8 +292,17 @@ class ListenerService : Service() {
                         cats.add(cat.categoryName() to cat.score().toDouble())
                     }
                 } catch (e: Exception) {
-                    Live.log("Detector error: " + e.message); continue
+                    Live.log("Detector error: " + e.message)
+                    mute.push(pcm, FRAME, true, writer != null, ::writeFrame)   // unknown sound: keep it out of the recording
+                    continue
                 }
+                // Recordings keep barking only: any frame with a human voice (or next to one) is muted.
+                val (voiceScore, voiceName) = Voice.score(cats)
+                val voice = voiceScore >= Voice.THRESHOLD
+                val recording = writer != null
+                mute.push(pcm, FRAME, voice, recording, ::writeFrame)
+                if (voice && recording && !voiceLogged) Live.log("Voice heard ($voiceName): muted in the recording")
+                voiceLogged = voice && recording
                 val s = BarkScore.score(cats)
                 val eng = engine!!
                 eng.feed(t, s.bark, db)
@@ -306,7 +317,8 @@ class ListenerService : Service() {
                 for ((n, v) in cats) if (v > (best[n] ?: -1.0)) best[n] = v
                 Live.top = best.entries.sortedByDescending { it.value }.take(3)
                     .joinToString(", ") { String.format(Locale.US, "%s %.2f", it.key, it.value) }.ifEmpty { "–" } +
-                    if (s.rejected && s.raw >= cfg.threshold) "\nNot counted: ${s.otherName} louder than the bark" else ""
+                    (if (s.rejected && s.raw >= cfg.threshold) "\nNot counted: ${s.otherName} louder than the bark" else "") +
+                    if (voice) String.format(Locale.US, "\nVoice heard (%s %.2f): not recorded", voiceName, voiceScore) else ""
                 if (eng.active) {
                     val ms = eng.runningMs(System.currentTimeMillis())
                     Live.status = "Barking detected"
@@ -364,9 +376,15 @@ class ListenerService : Service() {
         }
     }
 
+    /** Adds one frame (already muted if a voice was heard) to the open recording file. */
+    private fun writeFrame(p: ShortArray, n: Int, @Suppress("UNUSED_PARAMETER") muted: Boolean) {
+        try { writer?.write(p, n) } catch (e: Exception) { Live.log("Recording error: " + e.message) }
+    }
+
     /** Closes the current recording file and hands it to the ClipKeeper. */
     private fun closeSegment() {
         val w = writer ?: return
+        mute.flush(::writeFrame)             // the frame held back for the voice check belongs to this file
         writer = null
         if (w.close()) keeper.add(Seg(w.startedAt, System.currentTimeMillis(), w.file))?.file?.delete()
     }
