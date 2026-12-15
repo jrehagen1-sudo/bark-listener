@@ -14,7 +14,10 @@
         then a new recording starts right away
       * stops after 30 s of quiet (rounded up to the next 10 s file)
   - Audio is streamed to the cloud while recording, as 10-second WAV
-    files (the Stick has no room to store clips itself).
+    files (the Stick has no room to store clips itself). The website joins
+    recordings less than 60 s apart into one episode, keeps only the first
+    and the last 5 minutes of barking, drops the quiet tail, and silences
+    any stretch where a voice is heard.
 
   Setup (no code editing)
   - First start: the Stick makes a Wi-Fi hotspot "BarkStick-XXXXXX".
@@ -26,7 +29,7 @@
   Cloud (app.barkmeter.com, Authorization: Bearer <key>)
     POST /api/stick/hello?code=XXXXXX            check-in (every 5 min)
     POST /api/stick/clip?code=&clip=&part=N      one 10 s WAV per part
-    POST /api/stick/clip?code=&clip=&end=1&parts=&bark=&peak=
+    POST /api/stick/clip?code=&clip=&end=1&parts=&bark=&peak=&loud=a,b,c   (loud blocks per part)
 
   Buttons
     Side / power button:  click = next page: Main > Info > Sensitivity > Screen
@@ -100,6 +103,7 @@ struct Block {
   bool     lastOfClip;
   uint16_t barkSec;    // set on the last block: loud seconds in this recording
   int16_t  peakDb;     // set on the last block: loudest 100 ms level
+  uint8_t  partLoud;   // loud 100 ms blocks so far in this 10 s part (0-100)
 };
 
 QueueHandle_t freeQ, dataQ;
@@ -131,6 +135,7 @@ static uint16_t part = 0;
 static bool     prevLoud = false;
 static uint32_t lastEdgeMs = 0;
 static uint32_t clipLoudBlocks = 0;
+static uint8_t  partLoudCnt = 0;
 static float    clipPeak = -100;
 
 void makeClipId(char* out, size_t n) {
@@ -151,6 +156,7 @@ void startClip(uint32_t now) {
   makeClipId(clipId, sizeof(clipId));
   recStartMs = now;
   clipLoudBlocks = 0;
+  partLoudCnt = 0;
   clipPeak = -100;
   recording = true;
 }
@@ -167,6 +173,7 @@ void emitBlock(const int16_t* s, bool last) {
   b->lastOfClip = last;
   b->barkSec = (uint16_t)(clipLoudBlocks / 10);
   b->peakDb = (int16_t)lroundf(clipPeak);
+  b->partLoud = partLoudCnt;
   xQueueSend(dataQ, &b, portMAX_DELAY);
 }
 
@@ -206,7 +213,7 @@ void processBlock(const int16_t* s) {
   if (!recording && barkActive && now - runStartMs >= TRIGGER_MS) startClip(now);
 
   if (recording) {
-    if (loud) clipLoudBlocks++;
+    if (loud) { clipLoudBlocks++; if (partLoudCnt < 255) partLoudCnt++; }
     if (db > clipPeak) clipPeak = db;
     bool clipEnd = false;
     if (blkInSeg == SEG_BLOCKS - 1) {   // last block of a 10 s file
@@ -214,7 +221,7 @@ void processBlock(const int16_t* s) {
       clipEnd = quiet || (part + 1 >= MAX_PARTS);
     }
     emitBlock(s, clipEnd);
-    if (++blkInSeg >= SEG_BLOCKS) { blkInSeg = 0; part++; }
+    if (++blkInSeg >= SEG_BLOCKS) { blkInSeg = 0; part++; partLoudCnt = 0; }
     curPart = part;
     if (clipEnd) {
       recording = false;
@@ -335,7 +342,24 @@ void wavHeader(uint8_t* h, uint32_t dataBytes) {
   memcpy(h + 36, "data", 4); w32(40, dataBytes);
 }
 
+// Loud blocks per 10 s part of the current recording, sent with the "end" message ("40,38,0,...")
+// so the website can drop the quiet tail and keep the first and last 5 minutes of barking.
+static char     loudList[200] = "";
+static size_t   loudLen = 0;
+static uint16_t loudParts = 0;
+static uint32_t loudClip = 0;
+static uint8_t  segLoud = 0;
+
+void addLoud(uint8_t v) {
+  char t[6];
+  int n = snprintf(t, sizeof(t), loudParts ? ",%u" : "%u", (unsigned)v);
+  if (loudLen + n < sizeof(loudList)) { memcpy(loudList + loudLen, t, n + 1); loudLen += n; }
+  loudParts++;
+}
+
 void beginSegment(const Block* b) {
+  if (b->clipNo != loudClip) { loudClip = b->clipNo; loudLen = 0; loudList[0] = 0; loudParts = 0; }
+  segLoud = 0;
   segClip = b->clipNo;
   segPart = b->part;
   segNext = 0;
@@ -358,10 +382,12 @@ void endSegment(bool lastOfClip, uint16_t barkSec, int16_t peakDb) {
   if (code >= 200 && code < 300) upOk++; else if (linked) upFail++;
   if (code == 403) sayHello();          // unlinked or key problem: refresh status
   segOpen = false;
+  while (loudParts < segPart) addLoud(0);   // a part that never arrived counts as quiet
+  if (loudParts == segPart) addLoud(segLoud);
   if (lastOfClip && linked) {
-    char q[128];
-    snprintf(q, sizeof(q), "clip=%s&end=1&parts=%u&bark=%u&peak=%d",
-             segClipId, (unsigned)(segPart + 1), (unsigned)barkSec, (int)peakDb);
+    char q[320];
+    snprintf(q, sizeof(q), "clip=%s&end=1&parts=%u&bark=%u&peak=%d&loud=%s",
+             segClipId, (unsigned)(segPart + 1), (unsigned)barkSec, (int)peakDb, loudList);
     if (openPost("/api/stick/clip", q, "text/plain", 0)) finishPost();
   }
 }
@@ -377,6 +403,7 @@ void uploadTask(void*) {
     if (!segOpen) beginSegment(b);
     while (segNext < b->idx) { sendBytes(ZEROS, BLOCK_BYTES); segNext++; }  // fill dropped audio
     if (b->idx == segNext) { sendBytes((const uint8_t*)b->data, BLOCK_BYTES); segNext++; }
+    if (b->partLoud > segLoud) segLoud = b->partLoud;
     bool last = b->lastOfClip;
     uint16_t bs = b->barkSec;
     int16_t pk = b->peakDb;

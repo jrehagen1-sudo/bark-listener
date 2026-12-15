@@ -81,7 +81,7 @@ export default {
     try {
       if (p === '/api/stick/hello' || p === '/api/stick/clip') {
         await ensureSchema(env);
-        return await handleStickDevice(req, env, url);
+        return await handleStickDevice(req, env, url, ctx);
       }
       if (p.startsWith('/api/')) {
         await ensureSchema(env);
@@ -287,6 +287,9 @@ async function claimDevice(env, b) {
 
 const STICK_SEG_SEC = 10;      // seconds per uploaded WAV part
 const STICK_TRIGGER_SEC = 10;  // barking before a recording starts
+const STICK_KEEP_PARTS = 30;   // 30 x 10 s = 5 minutes of barking in first.wav and in last.wav
+// Whisper's usual output for noise with no speech in it; these alone don't count as a voice.
+const WHISPER_NOISE = new Set(['', 'you', 'thank you', 'thanks', 'thanks for watching', 'thank you for watching', 'bye', 'okay', 'oh', 'uh', 'um', 'hmm']);
 
 async function stickAuth(req, env, url) {
   const code = String(url.searchParams.get('code') || '').toUpperCase();
@@ -311,7 +314,7 @@ async function stickOwner(env, row) {
   return await env.DB.prepare('SELECT email, name, role FROM users WHERE email = ? AND active = 1').bind(row.user).first();
 }
 
-async function handleStickDevice(req, env, url) {
+async function handleStickDevice(req, env, url, ctx) {
   if (req.method !== 'POST') return errRes('POST only', 405);
   const a = await stickAuth(req, env, url);
   if (a.err) return a.err;
@@ -341,25 +344,18 @@ async function handleStickDevice(req, env, url) {
   if (!owner) return errRes('Not linked yet. Type code ' + row.code + ' on the Bark Meter website.', 403);
   const clip = String(url.searchParams.get('clip') || '');
   if (!/^[\w-]{1,40}$/.test(clip)) return errRes('Bad clip id', 400);
-  const epId = 'E' + 'stick-' + row.code + '-' + clip;
-  const ep = await env.DB.prepare('SELECT start, end FROM episodes WHERE id = ?').bind(epId).first();
+  const mapKey = `stickclip:${row.code}:${clip}`;
+  let map = null;
+  try { map = JSON.parse(await getMeta(env, mapKey, 'null')); } catch (e) {}
 
   if (url.searchParams.get('end') === '1') {
-    if (!ep) return okRes('no episode');
+    if (!map) return okRes('no episode');
     const parts = Math.max(1, Math.min(100, parseInt(url.searchParams.get('parts'), 10) || 1));
-    const start = new Date(ep.start);
-    const recStart = start.getTime() + STICK_TRIGGER_SEC * 1000;
-    const end = new Date(Math.max(Date.parse(ep.end), recStart + parts * STICK_SEG_SEC * 1000));
-    const durMin = (end - start) / 60000;
-    const barkSec = Math.max(0, Number(url.searchParams.get('bark')) || 0) + STICK_TRIGGER_SEC;
+    const loudRaw = String(url.searchParams.get('loud') || '');
+    const loud = /^\d+(,\d+)*$/.test(loudRaw) ? loudRaw.split(',').map(Number) : null;   // older Stick code sends none
+    const bark = Math.max(0, Number(url.searchParams.get('bark')) || 0);
     const peak = Number(url.searchParams.get('peak'));
-    const sustainedMin = Number((await settingsFor(env, owner)).sustainedMinutes) || 5;
-    await env.DB.prepare(
-      `UPDATE episodes SET end = ?, duration_min = ?, bark_seconds = ?, density = ?, peak_db = ?, sustained = ?,
-         clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ?), updated = ?, dirty = 1 WHERE id = ?`
-    ).bind(end.toISOString(), round(durMin, 2), round(barkSec, 1), round(Math.min(100, barkSec / (durMin * 60) * 100), 1),
-      isNaN(peak) ? 0 : round(peak, 1), durMin >= sustainedMin ? 1 : 0, epId, Date.now(), epId).run();
-    await mergeStickParts(env, epId);
+    ctx.waitUntil(finishStickRecording(env, owner, row.code, map, clip, parts, loud, bark, peak).catch(() => {}));
     return okRes('ended');
   }
 
@@ -370,60 +366,192 @@ async function handleStickDevice(req, env, url) {
   if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'RIFF') return errRes('Not a WAV file', 400);
 
   const nowMs = Date.now();
-  if (!ep) {
-    // The request finishes as the 10 s part ends; barking began STICK_TRIGGER_SEC before the recording.
+  if (!map) {
+    // First part of a new recording. The request finishes as the 10 s part ends.
     const recStart = nowMs - (part + 1) * STICK_SEG_SEC * 1000;
-    await logEpisode(env, owner, {
-      id: epId, start: new Date(recStart - STICK_TRIGGER_SEC * 1000).toISOString(), end: new Date(nowMs).toISOString(),
-      barkSeconds: STICK_TRIGGER_SEC, peakConf: 0, avgConf: 0, peakDb: 0, sustained: false,
-      device: row.name, sessionId: row.session_id || ''
-    });
+    const barkStart = recStart - STICK_TRIGGER_SEC * 1000;
+    // Same episode as the Stick's last recording if barking resumed within the gap (default 60 s),
+    // including the back-to-back recordings the Stick makes every 5 minutes while barking goes on.
+    const gapMs = (Number((await settingsFor(env, owner)).gapSeconds) || 60) * 1000;
+    let last = {};
+    try { last = JSON.parse(await getMeta(env, 'stickep:' + row.code, '{}')); } catch (e) {}
+    const lastEp = last.id ? await env.DB.prepare('SELECT user FROM episodes WHERE id = ?').bind(last.id).first() : null;
+    let epId;
+    if (lastEp && lastEp.user === owner.email && barkStart - (Number(last.lastBark) || 0) < gapMs) {
+      epId = last.id;
+    } else {
+      epId = 'E' + 'stick-' + row.code + '-' + clip;
+      await logEpisode(env, owner, {
+        id: epId, start: new Date(barkStart).toISOString(), end: new Date(nowMs).toISOString(),
+        barkSeconds: STICK_TRIGGER_SEC, peakConf: 0, avgConf: 0, peakDb: 0, sustained: false,
+        device: row.name, sessionId: row.session_id || ''
+      });
+    }
+    map = { ep: epId, rec: recStart };
+    await env.DB.batch([
+      setMetaStmt(env, mapKey, JSON.stringify(map)),
+      setMetaStmt(env, 'stickep:' + row.code, JSON.stringify({ id: epId, lastBark: nowMs }))
+    ]);
   } else {
-    const start = Date.parse(ep.start);
-    const end = Math.max(Date.parse(ep.end), nowMs);
-    await env.DB.prepare('UPDATE episodes SET end = ?, duration_min = ?, updated = ?, dirty = 1 WHERE id = ?')
-      .bind(new Date(end).toISOString(), round((end - start) / 60000, 2), nowMs, epId).run();
+    const ep = await env.DB.prepare('SELECT start, end FROM episodes WHERE id = ?').bind(map.ep).first();
+    if (ep) {
+      const start = Date.parse(ep.start);
+      const end = Math.max(Date.parse(ep.end), nowMs);
+      await env.DB.prepare('UPDATE episodes SET end = ?, duration_min = ?, updated = ?, dirty = 1 WHERE id = ?')
+        .bind(new Date(end).toISOString(), round((end - start) / 60000, 2), nowMs, map.ep).run();
+    }
   }
-  const name = 'part-' + String(part).padStart(2, '0') + '.wav';
+  const epId = map.ep;
+  const name = `part-${clip}-${String(part).padStart(2, '0')}.wav`;
   const key = `clips/${safeUser(owner.email)}/${epId}/${name}`;
   await env.CLIPS.put(key, bytes, { httpMetadata: { contentType: 'audio/wav' } });
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO clips (key, user, episode_id, name, size, mime, created, in_r2) VALUES (?, ?, ?, ?, ?, 'audio/wav', ?, 1)
-       ON CONFLICT(key) DO UPDATE SET size = excluded.size, in_r2 = 1`
-    ).bind(key, owner.email, epId, name, bytes.length, nowIso()),
-    env.DB.prepare('UPDATE episodes SET clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ?) WHERE id = ?').bind(epId, epId)
-  ]);
+  // Parts stay hidden ('part-' names) and "unchecked" until the voice check has run on them.
+  await env.DB.prepare(
+    `INSERT INTO clips (key, user, episode_id, name, size, mime, created, in_r2) VALUES (?, ?, ?, ?, ?, 'audio/x-unchecked', ?, 1)
+     ON CONFLICT(key) DO UPDATE SET size = excluded.size, mime = 'audio/x-unchecked', in_r2 = 1`
+  ).bind(key, owner.email, epId, name, bytes.length, nowIso()).run();
+  ctx.waitUntil(voiceCheck(env, key, bytes).catch(() => {}));
   return okRes('saved');
 }
 
-// Joins an episode's 10 s part-NN.wav files into one recording.wav (missing parts become silence).
-// Part rows are kept with in_r2 = 0 so the Drive sync never brings them back.
-async function mergeStickParts(env, epId) {
-  const rows = (await env.DB.prepare(
-    `SELECT key, user, name FROM clips WHERE episode_id = ? AND in_r2 = 1 AND name LIKE 'part-%' ORDER BY name`
-  ).bind(epId).all()).results;
-  if (!rows.length) return false;
-  const user = rows[0].user;
-  const outKey = `clips/${safeUser(user)}/${epId}/recording.wav`;
+/**
+ * Speech check for one 10 s Stick part (Workers AI Whisper). Where words are heard, that stretch
+ * (plus half a second each side) is replaced with silence; if the check can't run, the whole part
+ * is silenced, so a conversation is never kept by mistake.
+ */
+async function voiceCheck(env, key, bytes) {
+  const dataLen = bytes.length - 44;
+  const rate = new DataView(bytes.buffer, bytes.byteOffset).getUint32(24, true) || 8000;
+  let ranges = [[0, dataLen]];
+  try {
+    if (!env.AI) throw new Error('no AI binding');
+    const r = await env.AI.run('@cf/openai/whisper-large-v3-turbo', {
+      audio: Buffer.from(bytes).toString('base64'), vad_filter: true
+    });
+    const words = (t) => String(t || '').toLowerCase().replace(/[^a-z' ]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (WHISPER_NOISE.has(words(r && r.text))) ranges = [];
+    else if (Array.isArray(r.segments) && r.segments.length) {
+      ranges = r.segments.filter((g) => !WHISPER_NOISE.has(words(g.text))).map((g) => [
+        Math.max(0, Math.floor((Number(g.start) - 0.5) * rate) * 2),
+        Math.min(dataLen, Math.ceil((Number(g.end) + 0.5) * rate) * 2)
+      ]).filter(([a, b]) => b > a && !isNaN(a) && !isNaN(b));
+      if (!ranges.length && words(r.text)) ranges = [[0, dataLen]];
+    }
+  } catch (e) {
+    ranges = [[0, dataLen]];
+  }
+  if (ranges.length) {
+    const out = bytes.slice();
+    for (const [a, b] of ranges) out.fill(0, 44 + a, 44 + b);
+    await env.CLIPS.put(key, out, { httpMetadata: { contentType: 'audio/wav' } });
+  }
+  await env.DB.prepare("UPDATE clips SET mime = 'audio/wav' WHERE key = ?").bind(key).run();
+  return ranges.length > 0;
+}
+
+/** "part-<clip>-NN.wav" -> { clip, n } */
+function stickPart(name) {
+  const m = /^part-(.+)-(\d{2})\.wav$/.exec(name);
+  return m ? { clip: m[1], n: parseInt(m[2], 10) } : null;
+}
+
+/**
+ * One Stick recording ended. Drops its quiet tail (parts after the last one with barking), then keeps
+ * per episode only first.wav (the first 5 minutes of barking) and last.wav (the latest 5 minutes of
+ * barking not already in first.wav), like the phone app.
+ */
+async function finishStickRecording(env, owner, code, map, clip, parts, loud, bark, peak) {
+  const epId = map.ep;
+  const sel = () => env.DB.prepare(
+    `SELECT key, user, name, mime FROM clips WHERE episode_id = ? AND in_r2 = 1 AND name LIKE 'part-%' ORDER BY name`
+  ).bind(epId).all().then((r) => r.results);
+  const mine = (rows) => rows.filter((r) => { const p = stickPart(r.name); return p && p.clip === clip; });
+
+  // Wait (up to ~20 s) for the voice check on this recording's parts; silence any still unchecked.
+  let rows = mine(await sel());
+  for (let i = 0; i < 10 && rows.some((r) => r.mime === 'audio/x-unchecked'); i++) {
+    await new Promise((res) => setTimeout(res, 2000));
+    rows = mine(await sel());
+  }
+  for (const r of rows.filter((x) => x.mime === 'audio/x-unchecked')) {
+    const obj = await env.CLIPS.get(r.key);
+    if (obj) { const b = new Uint8Array(await obj.arrayBuffer()); b.fill(0, 44); await env.CLIPS.put(r.key, b); }
+    await env.DB.prepare("UPDATE clips SET mime = 'audio/wav' WHERE key = ?").bind(r.key).run();
+  }
+
+  // Quiet tail: parts after the last part with barking (needs the Stick's per-part loudness list).
+  let lastLoud = parts - 1;
+  if (loud && loud.length) {
+    lastLoud = 0;
+    loud.forEach((v, i) => { if (v > 0) lastLoud = i; });
+  }
+  const drop = rows.filter((r) => stickPart(r.name).n > lastLoud);
+  rows = rows.filter((r) => stickPart(r.name).n <= lastLoud);
+  await deleteClipRows(env, drop);
+
+  // Episode times and totals.
+  const lastBark = (Number(map.rec) || Date.now()) + (lastLoud + 1) * STICK_SEG_SEC * 1000;
+  const ep = await env.DB.prepare('SELECT start, end, bark_seconds, peak_db FROM episodes WHERE id = ?').bind(epId).first();
+  if (ep) {
+    const start = Date.parse(ep.start);
+    const end = Math.max(start + 1000, lastBark);
+    const durMin = (end - start) / 60000;
+    const barkSec = (Number(ep.bark_seconds) || 0) + bark;
+    const pk = Math.max(Number(ep.peak_db) || -100, isNaN(peak) ? -100 : peak);
+    const sustainedMin = Number((await settingsFor(env, owner)).sustainedMinutes) || 5;
+    await env.DB.prepare(
+      `UPDATE episodes SET end = ?, duration_min = ?, bark_seconds = ?, density = ?, peak_db = ?, sustained = ?, updated = ?, dirty = 1 WHERE id = ?`
+    ).bind(new Date(end).toISOString(), round(durMin, 2), round(barkSec, 1), round(Math.min(100, barkSec / (durMin * 60) * 100), 1),
+      round(pk, 1), durMin >= sustainedMin ? 1 : 0, Date.now(), epId).run();
+  }
+  const stKey = 'stickkeep:' + epId;
+  let st = { first: 0, done: [], lastBark: 0 };
+  try { st = Object.assign(st, JSON.parse(await getMeta(env, stKey, '{}'))); } catch (e) {}
+  if (!st.done.includes(clip)) st.done.push(clip);
+  st.lastBark = Math.max(st.lastBark, lastBark);
+  let last = {};
+  try { last = JSON.parse(await getMeta(env, 'stickep:' + code, '{}')); } catch (e) {}
+  if (last.id === epId) await setMeta(env, 'stickep:' + code, JSON.stringify({ id: epId, lastBark: st.lastBark }));
+
+  // first.wav: fill up to 5 minutes; those parts are then deleted.
+  const user = owner.email;
+  const take = rows.slice(0, Math.max(0, STICK_KEEP_PARTS - st.first));
+  if (take.length) {
+    await writeWav(env, user, epId, 'first.wav', take, true);
+    await deleteClipRows(env, take);
+    st.first += take.length;
+  }
+  // last.wav: the latest 5 minutes of barking parts from finished recordings (kept as parts until the episode closes).
+  const pool = (await sel()).filter((r) => { const p = stickPart(r.name); return p && st.done.includes(p.clip); });
+  const order = (r) => { const p = stickPart(r.name); return st.done.indexOf(p.clip) * 100 + p.n; };
+  pool.sort((a, b) => order(a) - order(b));
+  const extra = pool.length - STICK_KEEP_PARTS;
+  if (extra > 0) await deleteClipRows(env, pool.splice(0, extra));
+  if (pool.length) await writeWav(env, user, epId, 'last.wav', pool, false);
+  await setMeta(env, stKey, JSON.stringify(st));
+  await env.DB.prepare(
+    `UPDATE episodes SET clip_count = (SELECT COUNT(*) FROM clips WHERE episode_id = ? AND in_r2 = 1 AND name NOT LIKE 'part-%') WHERE id = ?`
+  ).bind(epId, epId).run();
+}
+
+/** Writes parts (in order) as one WAV: appended to an existing file when [append], else replacing it. */
+async function writeWav(env, user, epId, name, rows, append) {
+  const outKey = `clips/${safeUser(user)}/${epId}/${name}`;
   const chunks = [];
   let fmt = null;
-  const prev = await env.CLIPS.get(outKey);
-  if (prev) { const b = new Uint8Array(await prev.arrayBuffer()); fmt = b.slice(0, 44); chunks.push(b.subarray(44)); }
-  let expect = -1, segLen = 0;
+  if (append) {
+    const prev = await env.CLIPS.get(outKey);
+    if (prev) { const b = new Uint8Array(await prev.arrayBuffer()); fmt = b.slice(0, 44); chunks.push(b.subarray(44)); }
+  }
   for (const r of rows) {
     const obj = await env.CLIPS.get(r.key);
     if (!obj) continue;
     const b = new Uint8Array(await obj.arrayBuffer());
     if (b.length <= 44) continue;
     if (!fmt) fmt = b.slice(0, 44);
-    const n = parseInt(r.name.slice(5, 7), 10);
-    segLen = segLen || (b.length - 44);
-    if (!prev && expect >= 0 && n > expect) for (let k = expect; k < n; k++) chunks.push(new Uint8Array(segLen));
     chunks.push(b.subarray(44));
-    expect = n + 1;
   }
-  if (!fmt) return false;
+  if (!fmt) return;
   const dataLen = chunks.reduce((a, c) => a + c.length, 0);
   const out = new Uint8Array(44 + dataLen);
   out.set(fmt, 0);
@@ -433,25 +561,48 @@ async function mergeStickParts(env, epId) {
   let off = 44;
   chunks.forEach((c) => { out.set(c, off); off += c.length; });
   await env.CLIPS.put(outKey, out, { httpMetadata: { contentType: 'audio/wav' } });
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO clips (key, user, episode_id, name, size, mime, created, in_r2) VALUES (?, ?, ?, 'recording.wav', ?, 'audio/wav', ?, 1)
-       ON CONFLICT(key) DO UPDATE SET size = excluded.size, in_r2 = 1, drive_id = NULL, tries = 0`
-    ).bind(outKey, user, epId, out.length, nowIso()),
-    ...rows.map((r) => env.DB.prepare('UPDATE clips SET in_r2 = 0 WHERE key = ?').bind(r.key)),
-    env.DB.prepare('UPDATE episodes SET clip_count = 1, updated = ?, dirty = 1 WHERE id = ?').bind(Date.now(), epId)
-  ]);
-  await env.CLIPS.delete(rows.map((r) => r.key));
-  return true;
+  await env.DB.prepare(
+    `INSERT INTO clips (key, user, episode_id, name, size, mime, created, in_r2) VALUES (?, ?, ?, ?, ?, 'audio/wav', ?, 1)
+     ON CONFLICT(key) DO UPDATE SET size = excluded.size, in_r2 = 1, drive_id = NULL, tries = 0`
+  ).bind(outKey, user, epId, name, out.length, nowIso()).run();
 }
 
-// Backup for recordings whose "end" never arrived: merge parts once the episode is 10 min old.
+async function deleteClipRows(env, rows) {
+  if (!rows.length) return;
+  await env.CLIPS.delete(rows.map((r) => r.key));
+  await env.DB.batch(rows.map((r) => env.DB.prepare('DELETE FROM clips WHERE key = ?').bind(r.key)));
+}
+
+// Cron backup: recordings whose "end" never arrived (Stick lost power or Wi-Fi) are finished once their
+// newest part is 10 min old, and finished episodes drop their leftover last.wav source parts.
 async function mergeStaleStickParts(env) {
-  const eps = (await env.DB.prepare(
-    `SELECT DISTINCT c.episode_id AS id FROM clips c JOIN episodes e ON e.id = c.episode_id
-     WHERE c.in_r2 = 1 AND c.name LIKE 'part-%' AND e.end < ? LIMIT 3`
-  ).bind(new Date(Date.now() - 10 * 60000).toISOString()).all()).results;
-  for (const e of eps) { try { await mergeStickParts(env, e.id); } catch (err) {} }
+  const old = new Date(Date.now() - 10 * 60000).toISOString();
+  const rows = (await env.DB.prepare(
+    `SELECT episode_id, user, name, MAX(created) AS newest FROM clips WHERE in_r2 = 1 AND name LIKE 'part-%'
+     GROUP BY episode_id, substr(name, 1, length(name) - 7) HAVING newest < ? LIMIT 5`
+  ).bind(old).all()).results;
+  for (const r of rows) {
+    const p = stickPart(r.name);
+    if (!p) continue;
+    let st = { done: [] };
+    try { st = Object.assign(st, JSON.parse(await getMeta(env, 'stickkeep:' + r.episode_id, '{}'))); } catch (e) {}
+    if (st.done.includes(p.clip)) {
+      // Episode over (no barking for 10 min): last.wav is final, drop its source parts.
+      if (Date.now() - (Number(st.lastBark) || 0) > 10 * 60000) {
+        const parts = (await env.DB.prepare(`SELECT key, name FROM clips WHERE episode_id = ? AND name LIKE 'part-%'`).bind(r.episode_id).all()).results
+          .filter((x) => { const q = stickPart(x.name); return q && st.done.includes(q.clip); });
+        await deleteClipRows(env, parts);
+      }
+      continue;
+    }
+    const code = (/^Estick-([0-9A-F]{6})-/.exec(r.episode_id) || [])[1] || '';
+    let map = null;
+    try { map = JSON.parse(await getMeta(env, `stickclip:${code}:${p.clip}`, 'null')); } catch (e) {}
+    if (!map) map = { ep: r.episode_id, rec: Date.parse(r.newest) - 300000 };
+    const n = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM clips WHERE episode_id = ? AND name LIKE ?`)
+      .bind(r.episode_id, `part-${p.clip}-%`).first()).n;
+    try { await finishStickRecording(env, { email: r.user, role: 'tester' }, code, map, p.clip, n, null, 0, NaN); } catch (e) {}
+  }
 }
 
 async function listSticks(env, me) {
@@ -617,7 +768,7 @@ async function handleApi(req, env, ctx, url) {
   if (p === '/api/episodes' && method === 'GET') {
     const who = isOwner && url.searchParams.get('user') ? normEmail(url.searchParams.get('user')) : me.email;
     const eps = (await env.DB.prepare('SELECT * FROM episodes WHERE user = ? ORDER BY start DESC LIMIT 100').bind(who).all()).results;
-    const clips = (await env.DB.prepare('SELECT key, episode_id, name, size FROM clips WHERE user = ? AND in_r2 = 1 ORDER BY name').bind(who).all()).results;
+    const clips = (await env.DB.prepare("SELECT key, episode_id, name, size FROM clips WHERE user = ? AND in_r2 = 1 AND name NOT LIKE 'part-%' ORDER BY name").bind(who).all()).results;
     return okRes({ user: who, episodes: eps.map(epToObj), clips });
   }
   if (p === '/api/clip' && method === 'GET') return serveClip(req, env, me, url.searchParams.get('key'));
@@ -716,7 +867,7 @@ async function dashboardData(env, me, target) {
   const [eps, ses, clips] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM episodes WHERE user = ? ORDER BY start').bind(target.email),
     env.DB.prepare('SELECT * FROM listen_sessions WHERE user = ? ORDER BY started').bind(target.email),
-    env.DB.prepare('SELECT key, episode_id, name FROM clips WHERE user = ? AND in_r2 = 1 ORDER BY name').bind(target.email)
+    env.DB.prepare("SELECT key, episode_id, name FROM clips WHERE user = ? AND in_r2 = 1 AND name NOT LIKE 'part-%' ORDER BY name").bind(target.email)
   ]);
   const byEp = {};
   clips.results.forEach((c) => { (byEp[c.episode_id] = byEp[c.episode_id] || []).push(c.key); });

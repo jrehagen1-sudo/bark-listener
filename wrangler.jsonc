@@ -12,6 +12,7 @@
   // Created automatically on the first deploy.
   "d1_databases": [{ "binding": "DB", "database_name": "bark-meter" }],
   "r2_buckets": [{ "binding": "CLIPS", "bucket_name": "bark-clips" }],
+  "ai": { "binding": "AI" },
   // Two-way sync with the Google Sheet and Drive.
   "triggers": { "crons": ["*/5 * * * *"] }
 }
