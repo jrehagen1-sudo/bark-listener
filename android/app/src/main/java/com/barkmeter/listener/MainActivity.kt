@@ -54,6 +54,7 @@ class MainActivity : Activity() {
     private lateinit var startBtn: Button
     private lateinit var deviceIn: EditText
     private lateinit var logTxt: TextView
+    private lateinit var updateTxt: TextView
     private val checks = mutableListOf<Pair<Button, () -> Boolean>>()
 
     private val tick = object : Runnable {
@@ -107,8 +108,12 @@ class MainActivity : Activity() {
     private fun onStartStop() {
         if (isOn()) {
             ListenerService.stop(this)
+            // Look for a new version once stopping has finished (uploads and the last clip saved).
+            ui.postDelayed({ Updater.checkAndInstall(this, manual = false) }, 15_000)
             return
         }
+        // Start right away; if a new version exists it installs and listening resumes by itself.
+        Updater.checkAndInstall(this, manual = false)
         val need = mutableListOf<String>()
         if (!hasMic()) need += Manifest.permission.RECORD_AUDIO
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -217,6 +222,7 @@ class MainActivity : Activity() {
             b.isEnabled = !done
         }
         logTxt.text = Live.logText()
+        updateTxt.text = "Version " + Updater.versionName(this) + (if (Updater.status.isNotEmpty()) " · " + Updater.status else "")
     }
 
     private fun build(): View {
@@ -336,6 +342,9 @@ class MainActivity : Activity() {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$BASE_URL/dashboard")))
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         devCard.addView(row, lp(top = 8))
+        updateTxt = text("", 13f, color = "#6B7480")
+        devCard.addView(updateTxt, lp(top = 10))
+        devCard.addView(button("Check for update", "#1F2A37") { Updater.checkAndInstall(this, manual = true) }, lp(top = 6))
         devCard.addView(button("Unlink this phone", "#9AA1AA") { unlink() }, lp(top = 8))
         mainBox.addView(devCard)
 
