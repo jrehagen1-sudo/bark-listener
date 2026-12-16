@@ -460,22 +460,36 @@ async function voiceCheck(env, key, bytes) {
   return ranges.length > 0;
 }
 
-/* ---- Stick self-update: newest build from the GitHub "stick" release (notes: "Version N sha256 HEX size S") */
+/* ---- Stick self-update: newest build from the GitHub "stick" release.
+   Reads BarkStick.json (written by .github/workflows/stick.yml) from the release download link,
+   which is not rate-limited like api.github.com is from Cloudflare's shared addresses.
+   Falls back to the release notes ("Version N sha256 HEX size S"), and keeps the last good answer. */
+const STICK_FW_BASE = 'https://github.com/jrehagen1-sudo/bark-listener/releases/download/stick/';
 const STICK_RELEASE_API = 'https://api.github.com/repos/jrehagen1-sudo/bark-listener/releases/tags/stick';
 
 async function stickFirmwareInfo(env) {
   let fw = {};
   try { fw = JSON.parse(await getMeta(env, 'stick_fw', '{}')); } catch (e) {}
-  if (fw.at && Date.now() - fw.at < 15 * 60000) return fw;
+  if (fw.at && fw.v && Date.now() - fw.at < 5 * 60000) return fw;
+  let found = null;
   try {
-    const r = await fetch(STICK_RELEASE_API, { headers: { 'user-agent': 'barkmeter-worker', accept: 'application/vnd.github+json' } });
+    const r = await fetch(STICK_FW_BASE + 'BarkStick.json', { headers: { 'user-agent': 'barkmeter-worker' } });
     if (r.ok) {
       const j = await r.json();
-      const m = /Version (\d+) sha256 ([0-9a-f]{64}) size (\d+)/.exec(j.body || '');
-      const asset = (j.assets || []).find((x) => x.name === 'BarkStick.bin');
-      if (m && asset) fw = { v: +m[1], sha: m[2], size: +m[3], url: asset.browser_download_url };
+      if (j && j.v > 0 && /^[0-9a-f]{64}$/.test(j.sha || '') && j.size > 0) found = { v: +j.v, sha: j.sha, size: +j.size, url: STICK_FW_BASE + 'BarkStick.bin' };
     }
   } catch (e) {}
+  if (!found) {
+    try {
+      const r = await fetch(STICK_RELEASE_API, { headers: { 'user-agent': 'barkmeter-worker', accept: 'application/vnd.github+json' } });
+      if (r.ok) {
+        const j = await r.json();
+        const m = /Version (\d+) sha256 ([0-9a-f]{64}) size (\d+)/.exec(j.body || '');
+        if (m) found = { v: +m[1], sha: m[2], size: +m[3], url: STICK_FW_BASE + 'BarkStick.bin' };
+      }
+    } catch (e) {}
+  }
+  if (found && (!fw.v || found.v >= fw.v)) fw = found;   // a failed lookup keeps the last good answer
   fw.at = Date.now();
   await setMeta(env, 'stick_fw', JSON.stringify(fw));
   return fw;

@@ -59,5 +59,6 @@ jobs:
           if ! gh release view stick >/dev/null 2>&1; then
             gh release create stick --title "Bark Stick firmware" --notes "Newest Bark Stick firmware." --latest=false
           fi
-          gh release upload stick BarkStick.bin --clobber
+          printf '{"v":%s,"sha":"%s","size":%s}\n' "${{ github.run_number }}" "$SHA" "$SIZE" > BarkStick.json
+          gh release upload stick BarkStick.bin BarkStick.json --clobber
           gh release edit stick --notes "Version ${{ github.run_number }} sha256 $SHA size $SIZE, built from ${GITHUB_SHA::7}."
