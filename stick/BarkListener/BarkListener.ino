@@ -9,6 +9,9 @@
   - Screen: live level (dB), noise floor, trigger level, counters,
     and a scrolling history graph (1 min / 10 min / 1 hr).
   - Recording rules:
+      * a bark = a short, sharp, high-pitched spike: loud for 0.1-0.3 s above the
+        noise floor, then quiet again (a truck or a long rumble is not a bark)
+      * barking = 3 or more bark spikes within 5 s
       * starts after 10 s of barking
       * while barking continues, each recording is max 5 minutes,
         then a new recording starts right away
@@ -101,6 +104,11 @@ constexpr uint32_t GAP_MS        = 3000;   // pauses shorter than this = same ba
 constexpr uint32_t STOP_QUIET_MS = 30000;  // 30 s quiet stops it
 constexpr float    MIN_TRIGGER_DB = -50.0f; // never trigger below this level
 const float  SENS_DB[3]   = {10.0f, 15.0f, 20.0f};   // dB above noise floor
+// Bark shape (tuned Dec 2026 on a test clip: barks ~0.14 s, every ~0.7 s, ~2 kHz vs ~0.8 kHz for other noise)
+const float  SENS_HZ[3]   = {1200.0f, 1500.0f, 1700.0f}; // a spike's sound must be at least this high-pitched
+constexpr int      SPIKE_MAX_BLOCKS = 3;     // loud for at most 0.3 s, then quiet again
+constexpr int      SPIKES_NEEDED    = 3;     // this many spikes ...
+constexpr uint32_t SPIKE_WINDOW_MS  = 5000;  // ... within this long = barking
 const char*  SENS_NAME[3] = {"HIGH", "MED", "LOW"};
 
 // ---------- screen / history ----------
@@ -147,8 +155,9 @@ static uint32_t clipNo = 0;
 static char     clipId[20] = "";
 static int      blkInSeg = 0;
 static uint16_t part = 0;
-static bool     prevLoud = false;
-static uint32_t lastEdgeMs = 0;
+static int      runBlocks = 0, runHigh = 0;     // current loud stretch: blocks, high-pitched blocks
+static uint32_t spikeMs[SPIKES_NEEDED] = {0};   // times of the latest bark spikes
+static int      spikeHead = 0;
 static uint32_t clipLoudBlocks = 0;
 static uint8_t  partLoudCnt = 0;
 static float    clipPeak = -100;
@@ -200,6 +209,11 @@ void processBlock(const int16_t* s) {
   double acc = 0;
   for (size_t i = 0; i < BLOCK_SAMPLES; i++) { float d = s[i] - mean; acc += d * d; }
   float rms = sqrtf((float)(acc / BLOCK_SAMPLES));
+  // Pitch: how fast the sound wiggles. Energy of the sample-to-sample change vs the sound's energy
+  // gives a typical frequency (a pure tone of f Hz gives 2 * (1 - cos(2*pi*f/8000))).
+  double dacc = 0;
+  for (size_t i = 1; i < BLOCK_SAMPLES; i++) { float d = (float)s[i] - s[i - 1]; dacc += d * d; }
+  float ratio = acc > 0 ? (float)(dacc / acc) : 0;
   float db = 20.0f * log10f(rms / 32768.0f + 1e-6f);
   levelDb = db;
   blocksHeard++;
@@ -214,21 +228,36 @@ void processBlock(const int16_t* s) {
   trigDb = trig;
   bool loud = db > trig;
   loudNow = loud;
+  const float w = 2.0f * 3.14159265f * SENS_HZ[sensIdx] / SAMPLE_RATE;
+  bool high = ratio >= 2.0f * (1.0f - cosf(w));
 
   uint32_t now = millis();
+  int spikeBlocks = 0;   // > 0 when a bark spike just ended
   if (loud) {
-    if (!barkActive) { barkActive = true; runStartMs = now; }
-    if (!prevLoud && now - lastEdgeMs > 250) { barks++; lastEdgeMs = now; }
-    lastLoudMs = now;
-  } else if (barkActive && now - lastLoudMs > GAP_MS) {
-    barkActive = false;
+    runBlocks++;
+    if (high) runHigh++;
+  } else {
+    if (runBlocks >= 1 && runBlocks <= SPIKE_MAX_BLOCKS && runHigh * 2 >= runBlocks) spikeBlocks = runBlocks;
+    runBlocks = 0; runHigh = 0;
   }
-  prevLoud = loud;
+  if (spikeBlocks) {
+    barks++;
+    spikeMs[spikeHead] = now;
+    spikeHead = (spikeHead + 1) % SPIKES_NEEDED;
+    uint32_t oldest = spikeMs[spikeHead];         // the spike SPIKES_NEEDED - 1 spikes ago
+    if (oldest && now - oldest <= SPIKE_WINDOW_MS) {
+      if (!barkActive) { barkActive = true; runStartMs = oldest; }
+      lastLoudMs = now;
+    } else if (barkActive) {
+      lastLoudMs = now;                            // one more bark keeps barking going
+    }
+  }
+  if (barkActive && now - lastLoudMs > GAP_MS) barkActive = false;
 
   if (!recording && barkActive && now - runStartMs >= TRIGGER_MS) startClip(now);
 
   if (recording) {
-    if (loud) { clipLoudBlocks++; if (partLoudCnt < 255) partLoudCnt++; }
+    if (spikeBlocks && barkActive) { clipLoudBlocks += spikeBlocks; partLoudCnt = (uint8_t)min(255, partLoudCnt + spikeBlocks); }
     if (db > clipPeak) clipPeak = db;
     bool clipEnd = false;
     if (blkInSeg == SEG_BLOCKS - 1) {   // last block of a 10 s file
