@@ -25,3 +25,15 @@
 No keys or data live in this repository. The secret key is stored in the Apps Script project's
 properties, the Cloudflare secrets in the Worker settings, and the deploy credentials are encrypted
 GitHub Actions secrets.
+
+## Evidence rules (Dec 2026)
+
+Every burst is recorded and logged. The Worker's 5-minute cron (`pruneEvidence`) settles each burst about
+30 hours after its 4-hour slot of the day, once no 24-hour window touching it can change:
+- 30+ minutes continuous: kept as a "30+ min run" (first and last 5 minutes of audio).
+- Part of 60+ minutes within 24 hours: the longest burst in each 4-hour slot keeps its audio ("evidence sample",
+  about 6 a day); the rest keep only their log line.
+- Never part of a rule: audio deleted, log line kept and folded into one summary line per day.
+The dashboard opens on Today with a live "last 24 hours" meter (tap for the 14-day rolling history); My log shows
+today with earlier days behind "Show history".
+

@@ -123,7 +123,10 @@
   <div id="p-log" class="card">
     <div class="row"><h2>Barking episodes</h2><span class="sub" id="logCount"></span></div>
     <div class="row hidden" id="viewAs" style="margin-bottom:8px"><span class="sub">Showing:</span><select id="viewUser" style="width:auto;flex:1"></select></div>
+    <div class="sub" id="meterLine" style="margin-bottom:6px"></div>
     <ul id="epList"></ul>
+    <div style="margin-top:8px"><button class="ghost" id="histBtn">Show history</button></div>
+    <ul id="histList" class="hidden"></ul>
   </div>
 
   <div id="p-fb" class="card hidden">
@@ -295,19 +298,46 @@
       const d = await api('/api/episodes' + (who ? '?user=' + encodeURIComponent(who) : ''));
       const clips = {};
       d.clips.forEach((c) => { (clips[c.episode_id] = clips[c.episode_id] || []).push(c); });
-      $('logCount').textContent = d.episodes.length ? d.episodes.length + ' shown' : '';
-      if (!d.episodes.length) { list.replaceChildren(el('li', { class: 'muted' }, 'No barking logged yet. Open the Listener to start.')); return; }
-      list.replaceChildren(...d.episodes.map((e) => {
-        const dur = e.durationMin < 1 ? Math.round(e.durationMin * 60) + ' s' : e.durationMin.toFixed(1) + ' min';
-        return el('li', {},
-          el('div', { class: 'row' },
-            el('span', {}, fmtDT(e.start) + ' – ' + fmtT(e.end)),
-            el('span', {}, dur, el('span', { class: 'pill' + (e.sustained ? ' sus' : '') }, e.sustained ? 'sustained' : 'short'))),
-          e.notes ? el('div', { class: 'sub' }, e.notes) : null,
-          (clips[e.id] || []).map((c) => el('audio', { controls: '', preload: 'none', src: '/api/clip?key=' + encodeURIComponent(c.key) })));
-      }));
+      // Live meter: barking in the last 24 hours, counted toward the 60-minute (intermittent) rule.
+      const now = Date.now(), win = 24 * 3600000;
+      let mins = 0;
+      d.episodes.forEach((e) => { const a = Math.max(Date.parse(e.start), now - win), b = Math.min(Date.parse(e.end), now); if (b > a) mins += (b - a) / 60000; });
+      $('meterLine').textContent = 'Last 24 hours: ' + Math.round(mins) + ' of 60 minutes';
+      // Today up front; earlier days only in the history, already pruned to what counted.
+      const today = new Date(); today.setHours(0, 0, 0, 0);
+      const todays = d.episodes.filter((e) => Date.parse(e.start) >= today.getTime());
+      $('logCount').textContent = todays.length ? todays.length + ' today' : '';
+      list.replaceChildren(...(todays.length ? todays.map((e) => epItem(e, clips))
+        : [el('li', { class: 'muted' }, d.episodes.length ? 'No barking today.' : 'No barking logged yet. Open the Listener to start.')]));
+      const hist = [], byDay = {};
+      d.episodes.filter((e) => Date.parse(e.start) < today.getTime()).forEach((e) => {
+        if (e.evidence === 'short' || e.evidence === 'counted') {
+          const k = new Date(e.start).toDateString();
+          if (!byDay[k]) { byDay[k] = { n: 0, min: 0 }; hist.push({ day: k, t: e.start }); }
+          byDay[k].n++; byDay[k].min += e.durationMin;
+        } else hist.push(e);
+      });
+      $('histList').replaceChildren(...(hist.length ? hist.map((h) => h.day
+        ? el('li', { class: 'sub' }, new Date(h.t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ': ' +
+            byDay[h.day].n + ' short bark' + (byDay[h.day].n === 1 ? '' : 's') + ', ' + Math.round(byDay[h.day].min) + ' min total (no audio kept)')
+        : epItem(h, clips)) : [el('li', { class: 'muted' }, 'No earlier barking.')]));
     } catch (e) { list.replaceChildren(el('li', { class: 'msg' }, e.message)); }
   }
+  const EV_LABEL = { run: '30+ min run', sample: 'evidence sample' };
+  function epItem(e, clips) {
+    const dur = e.durationMin < 1 ? Math.round(e.durationMin * 60) + ' s' : e.durationMin.toFixed(1) + ' min';
+    const lab = EV_LABEL[e.evidence] || (e.sustained ? 'sustained' : 'short');
+    return el('li', {},
+      el('div', { class: 'row' },
+        el('span', {}, fmtDT(e.start) + ' – ' + fmtT(e.end)),
+        el('span', {}, dur, el('span', { class: 'pill' + (e.sustained || e.evidence ? ' sus' : '') }, lab))),
+      e.notes ? el('div', { class: 'sub' }, e.notes) : null,
+      (clips[e.id] || []).map((c) => el('audio', { controls: '', preload: 'none', src: '/api/clip?key=' + encodeURIComponent(c.key) })));
+  }
+  $('histBtn').onclick = () => {
+    const open = $('histList').classList.toggle('hidden') === false;
+    $('histBtn').textContent = open ? 'Hide history' : 'Show history';
+  };
   $('viewUser').onchange = loadLog;
 
   /* ---------------- feedback */

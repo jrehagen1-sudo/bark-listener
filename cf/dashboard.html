@@ -61,6 +61,12 @@
   .tlsvg text{font-size:13px}
   .tlhit{cursor:pointer}
   .tlhit:hover{fill:#1f2a37;fill-opacity:.06}
+  #meter{cursor:pointer}
+  .mhead{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .mhead b{font-size:22px;color:var(--accent)}
+  .mtrack{height:12px;background:#eceff3;border-radius:99px;overflow:hidden;margin:8px 0 4px}
+  .mfill{height:100%;background:var(--accent);border-radius:99px}
+  tr.sumrow td{color:var(--muted);font-size:13px;background:#fafbfc}
 </style>
 </head>
 <body>
@@ -79,8 +85,9 @@
   </div>
   <div class="bar">
     <select id="range">
+      <option value="1" selected>Today</option>
       <option value="7">Last 7 days</option>
-      <option value="14" selected>Last 14 days</option>
+      <option value="14">Last 14 days</option>
       <option value="30">Last 30 days</option>
       <option value="90">Last 90 days</option>
       <option value="all">All data</option>
@@ -92,6 +99,16 @@
     <button id="refresh">Refresh</button>
     <button id="pdfBtn" class="primary">Download PDF report</button>
     <span class="status"><span class="dot" id="liveDot"></span><span id="liveTxt">Checking listener…</span></span>
+  </div>
+
+  <div class="card" id="meter" title="Tap for history">
+    <div class="mhead"><h2 style="margin:0">Last 24 hours</h2><span><b id="mVal">—</b> <span class="muted" id="mOf"></span></span></div>
+    <div class="mtrack"><div class="mfill" id="mFill" style="width:0"></div></div>
+    <div class="muted" id="mSub">Barking counted toward the intermittent rule. Tap for history.</div>
+    <div id="mHist" style="display:none;margin-top:10px">
+      <div id="mChart"></div>
+      <div class="legend"><span><i style="background:var(--accent)"></i>Rolling 24-hour total (minutes), last 14 days</span><span><i style="background:var(--ink)"></i>Limit</span></div>
+    </div>
   </div>
 
   <div class="kpis" id="kpis"></div>
@@ -263,18 +280,81 @@
       '<td>' + esc(R.fmtDur(x.barkingMin)) + '</td><td>' + (x.clips || '—') + '</td></tr>').join('');
   }
 
+  // Incidents list: runs, evidence samples and (still being counted) recent bursts. Bursts the cleanup found
+  // were never part of a rule, or only counted toward one, are folded into one summary line per day.
+  const HIDDEN = { short: 1, counted: 1 };
   function renderRows() {
-    const list = ($('susOnly').checked ? stats.sustained : stats.episodes).slice().reverse();
-    if (!list.length) { $('rows').innerHTML = '<tr><td colspan="9" class="empty">No incidents in this period.</td></tr>'; return; }
-    $('rows').innerHTML = list.map(e =>
+    const all = stats.episodes.slice().reverse();
+    const shown = all.filter(e => !HIDDEN[e.evidence] && (!$('susOnly').checked || e.sustained));
+    const byDay = {};
+    all.forEach(e => {
+      if (shown.indexOf(e) >= 0) return;
+      const d = R.startOfDay(e.s);
+      const x = byDay[d] = byDay[d] || { n: 0, min: 0, counted: 0 };
+      x.n++; x.min += e.durationMin; if (e.evidence === 'counted') x.counted++;
+    });
+    const days = Object.keys(byDay).map(Number).sort((a, b) => b - a);
+    if (!shown.length && !days.length) { $('rows').innerHTML = '<tr><td colspan="9" class="empty">No incidents in this period.</td></tr>'; return; }
+    const sumRow = (d) => { const x = byDay[d]; return '<tr class="sumrow"><td></td><td>' + esc(new Date(d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })) +
+      '</td><td colspan="7">' + x.n + ' short bark' + (x.n === 1 ? '' : 's') + ', ' + esc(R.fmtDur(x.min)) + ' total' +
+      (x.counted ? ' · ' + x.counted + ' counted toward a 60-minute day (no audio kept)' : '') + '</td></tr>'; };
+    let html = '', di = 0;
+    shown.forEach(e => {
+      while (di < days.length && days[di] > e.s) html += sumRow(days[di++]);
+      html += rowHtml(e);
+    });
+    while (di < days.length) html += sumRow(days[di++]);
+    $('rows').innerHTML = html;
+  }
+  const EVIDENCE_LABEL = { run: '30+ min run', sample: 'Evidence sample' };
+  function rowHtml(e) {
+    return [e].map(e =>
       '<tr><td>' + (e.bs || '') + '</td><td>' + esc(new Date(e.s).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })) + '</td>' +
       '<td>' + esc(R.fmtTime(e.s)) + '</td><td>' + esc(R.fmtTime(e.e)) + '</td>' +
       '<td>' + esc(R.fmtDur(e.durationMin)) + '</td><td>' + Math.round(e.density) + '%</td>' +
       '<td>' + (e.peakDb ? e.peakDb.toFixed(0) + ' dBFS' : '—') + '</td>' +
-      '<td><span class="pill' + (e.sustained ? ' sus' : '') + '">' + (e.sustained ? 'Sustained' : 'Short') + '</span></td>' +
+      '<td><span class="pill' + (e.sustained || e.evidence ? ' sus' : '') + '">' + (EVIDENCE_LABEL[e.evidence] || (e.sustained ? 'Sustained' : 'Short')) + '</span></td>' +
       '<td>' + ((e.clipKeys || []).length ? e.clipKeys.map((k, i) => '<a href="/api/clip?key=' + encodeURIComponent(k) + '" target="_blank">▶ ' + (i + 1) + '</a>').join(' ') : '—') + '</td></tr>'
     ).join('');
   }
+
+  /* Live meter: barking in the rolling 24 hours ending now; tap for the 14-day history of that total. */
+  function rolling(t, winMs) {
+    let m = 0;
+    data.episodes.forEach(e => {
+      const s = Date.parse(e.start), en = Date.parse(e.end);
+      const a = Math.max(s, t - winMs), b = Math.min(en, t);
+      if (b > a) m += (b - a) / 60000;
+    });
+    return m;
+  }
+  function renderMeter() {
+    const lim = Number(data.settings.intermittentMinutes) || 60, hrs = Number(data.settings.windowHours) || 24;
+    const v = rolling(Date.now(), hrs * 3600000);
+    $('mVal').textContent = Math.round(v) + ' min';
+    $('mOf').textContent = 'of ' + lim + ' in the last ' + hrs + ' hours';
+    $('mFill').style.width = Math.min(100, v / lim * 100) + '%';
+    if ($('mHist').style.display !== 'none') renderMeterHistory(lim, hrs);
+  }
+  function renderMeterHistory(lim, hrs) {
+    const now = Date.now(), H = 3600000, n = 14 * 24, pts = [];
+    for (let i = n; i >= 0; i--) pts.push(rolling(now - i * H, hrs * H));
+    const W = 520, Ht = 160, L = 30, B = 20, Tp = 8, w = W - L - 4, h = Ht - B - Tp;
+    const max = niceMax(Math.max(lim * 1.2, ...pts));
+    const x = (i) => L + w * i / n, y = (v) => Tp + h - h * v / max;
+    let s = '<svg viewBox="0 0 ' + W + ' ' + Ht + '" width="100%" role="img">';
+    for (let k = 0; k <= 4; k++) { const yy = Tp + h - h * k / 4; s += '<line x1="' + L + '" x2="' + (L + w) + '" y1="' + yy + '" y2="' + yy + '" stroke="#e6e9ee"/><text x="' + (L - 5) + '" y="' + (yy + 3) + '" text-anchor="end">' + Math.round(max * k / 4) + '</text>'; }
+    for (let d = 0; d <= 14; d += 2) { const t = now - (14 - d) * 24 * H; s += '<text x="' + x(d * 24) + '" y="' + (Ht - 5) + '" text-anchor="' + (d === 14 ? 'end' : d === 0 ? 'start' : 'middle') + '">' + esc(new Date(t).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' })) + '</text>'; }
+    s += '<line x1="' + L + '" x2="' + (L + w) + '" y1="' + y(lim) + '" y2="' + y(lim) + '" stroke="#1f2a37" stroke-dasharray="4 3"/>';
+    s += '<polyline fill="none" stroke="#b42318" stroke-width="1.6" points="' + pts.map((v, i) => x(i).toFixed(1) + ',' + y(v).toFixed(1)).join(' ') + '"/></svg>';
+    $('mChart').innerHTML = s;
+  }
+  $('meter').onclick = () => {
+    const open = $('mHist').style.display === 'none';
+    $('mHist').style.display = open ? '' : 'none';
+    $('mSub').textContent = open ? 'Barking counted toward the intermittent rule. Tap to close.' : 'Barking counted toward the intermittent rule. Tap for history.';
+    if (data) renderMeter();
+  };
 
   function svgBars(v1, v2, labels, shade) {
     const W = 520, H = 210, L = 30, B = 22, Tp = 8, w = W - L - 4, h = H - B - Tp;
@@ -445,7 +525,7 @@
       data = await api('/api/dashboard' + (client ? '?user=' + encodeURIComponent(client) : ''));
       DETAILS.forEach(k => { $(k).value = data.settings[k]; });
       showClients();
-      render(); renderTimeline(); showLive();
+      render(); renderTimeline(); showLive(); renderMeter();
     } catch (e) {
       $('findings').innerHTML = '<li>Could not load data: ' + esc(e.message || e) + '</li>';
     } finally { $('refresh').disabled = false; }

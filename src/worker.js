@@ -4,7 +4,8 @@
  *   /            app page: sign in, My log, Feedback, Admin (owner)
  *   /listener    the Listener page (index.html), wired to /api/rpc
  *   /api/...     JSON API (cookie sign-in)
- *   cron         every 5 min: merges StickC clip parts (Google Sheet + Drive sync is turned off: GOOGLE_SYNC)
+ *   cron         every 5 min: merges StickC clip parts, then prunes audio that no ordinance rule needs
+ *                (pruneEvidence; Google Sheet + Drive sync is turned off: GOOGLE_SYNC)
  *
  *   /auth/google      "Sign in with Google" (approved emails only; set on the Admin tab)
  *   /api/stick/hello, /api/stick/clip   Bark Stick (M5StickC) check-in and 10 s WAV uploads
@@ -67,7 +68,9 @@ const SCHEMA = [
 let schemaReady = null;
 function ensureSchema(env) {
   if (!schemaReady) {
-    schemaReady = env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s))).catch((e) => { schemaReady = null; throw e; });
+    schemaReady = env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)))
+      .then(() => env.DB.prepare('ALTER TABLE episodes ADD COLUMN evidence TEXT').run().catch(() => {}))  // already added
+      .catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
 }
@@ -113,7 +116,9 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(mergeStaleStickParts(env).catch(() => {}).then(() => (GOOGLE_SYNC ? runSync(env) : null)));
+    ctx.waitUntil(mergeStaleStickParts(env).catch(() => {})
+      .then(() => ensureSchema(env)).then(() => pruneEvidence(env)).catch(() => {})
+      .then(() => (GOOGLE_SYNC ? runSync(env) : null)));
   }
 };
 
@@ -804,7 +809,7 @@ async function handleApi(req, env, ctx, url) {
   }
   if (p === '/api/episodes' && method === 'GET') {
     const who = isOwner && url.searchParams.get('user') ? normEmail(url.searchParams.get('user')) : me.email;
-    const eps = (await env.DB.prepare('SELECT * FROM episodes WHERE user = ? ORDER BY start DESC LIMIT 100').bind(who).all()).results;
+    const eps = (await env.DB.prepare('SELECT * FROM episodes WHERE user = ? ORDER BY start DESC LIMIT 400').bind(who).all()).results;
     const clips = (await env.DB.prepare("SELECT key, episode_id, name, size FROM clips WHERE user = ? AND in_r2 = 1 AND name NOT LIKE 'part-%' ORDER BY name").bind(who).all()).results;
     return okRes({ user: who, episodes: eps.map(epToObj), clips });
   }
@@ -1069,7 +1074,7 @@ const epToObj = (r) => ({
   id: r.id, user: r.user, start: r.start, end: r.end, durationMin: r.duration_min, barkSeconds: r.bark_seconds,
   density: r.density, peakConf: r.peak_conf, avgConf: r.avg_conf, peakDb: r.peak_db, sustained: !!r.sustained,
   clipsUrl: r.clips_url || '', clipCount: r.clip_count || 0, device: r.device || '', sessionId: r.session_id || '',
-  notes: r.notes || '', barkSession: r.bark_session || '', updated: r.updated
+  notes: r.notes || '', barkSession: r.bark_session || '', updated: r.updated, evidence: r.evidence || ''
 });
 const sesToObj = (r) => ({
   id: r.id, user: r.user, device: r.device || '', started: r.started || '', lastBeat: r.last_beat || '',
@@ -1244,6 +1249,99 @@ async function gas(env, action, payload) {
  * (Cloudflare D1 + R2), and asks Apps Script to clear the same rows in the Google Sheet and trash the
  * Drive clips. Accounts, approved emails, settings, linked devices and tester requests are kept.
  */
+/* ================================================================ evidence pruning
+ * Every burst is recorded and logged. Once a burst can no longer become part of a rule (its 24-hour
+ * windows are all closed), its audio is kept only if it is evidence:
+ *   run     30+ min continuous (incessant rule): keeps its first and last 5 minutes (the phone already cut the middle)
+ *   sample  part of 60+ min within 24 h (intermittent rule) and the longest such burst in its 4-hour slot
+ *           of the day, so a day that hits 60 keeps about 6 bursts spread from morning to night
+ *   counted part of a 60-minute day but not a sample: audio deleted, log line kept
+ *   short   never part of any rule: audio deleted, log line kept (hidden from the lists)
+ * Episodes with no evidence value are still being counted (the live meter). */
+
+const HOUR_MS = 3600000;
+const SLOT_HOURS = 4;
+const SETTLE_MS = 2 * HOUR_MS;   // allowance for an episode that is still running when its window closes
+
+/** Pure: decides evidence for pending episodes. eps sorted by start; each { id, s, e, min, evidence, hasClip, slot }.
+ *  Returns { id: evidence } for episodes that are final now. */
+export function classifyEvidence(eps, now, st) {
+  const incLim = Number(st.incessantMinutes) || 30;
+  const intLim = Number(st.intermittentMinutes) || 60;
+  const winMs = (Number(st.windowHours) || 24) * HOUR_MS;
+  const qual = new Array(eps.length).fill(false);
+  for (let i = 0; i < eps.length; i++) {
+    let sum = 0, j = i;
+    for (; j < eps.length && eps[j].s < eps[i].s + winMs; j++) sum += eps[j].min;
+    if (sum >= intLim) for (let k = i; k < j; k++) qual[k] = true;
+  }
+  const slots = new Map();
+  eps.forEach((ep, i) => {
+    if (!slots.has(ep.slot)) slots.set(ep.slot, []);
+    slots.get(ep.slot).push(i);
+  });
+  const out = {};
+  for (const idx of slots.values()) {
+    const pend = idx.filter((i) => !eps[i].evidence);
+    if (!pend.length) continue;
+    const slotStart = Math.min(...idx.map((i) => eps[i].s));
+    // Final only when no later burst could still change a window that touches this slot.
+    if (now < slotStart + SLOT_HOURS * HOUR_MS + winMs + SETTLE_MS) continue;
+    const hasRun = idx.some((i) => eps[i].min >= incLim || eps[i].evidence === 'run');
+    let best = -1;
+    if (!hasRun && !idx.some((i) => eps[i].evidence === 'sample')) {
+      idx.forEach((i) => { if (qual[i] && eps[i].hasClip && (best < 0 || eps[i].min > eps[best].min)) best = i; });
+    }
+    pend.forEach((i) => {
+      const ep = eps[i];
+      out[ep.id] = ep.min >= incLim ? 'run' : !qual[i] ? 'short' : i === best ? 'sample' : 'counted';
+    });
+  }
+  return out;
+}
+
+async function pruneEvidence(env) {
+  const users = (await env.DB.prepare(
+    "SELECT user, MIN(start) AS first FROM episodes WHERE evidence IS NULL OR evidence = '' GROUP BY user"
+  ).all()).results;
+  const now = Date.now();
+  for (const u of users) {
+    try { await pruneUser(env, u.user, u.first, now); } catch (e) { /* try again next run */ }
+  }
+}
+
+async function pruneUser(env, user, first, now) {
+  const role = (await env.DB.prepare('SELECT role FROM users WHERE email = ?').bind(user).first() || {}).role || '';
+  const st = await settingsFor(env, { email: user, role });
+  const winMs = (Number(st.windowHours) || 24) * HOUR_MS;
+  const from = new Date(Date.parse(first) - winMs - SLOT_HOURS * HOUR_MS).toISOString();
+  const rows = (await env.DB.prepare(
+    `SELECT e.id, e.start, e.end, e.duration_min, e.evidence,
+       (SELECT COUNT(*) FROM clips c WHERE c.episode_id = e.id) AS clips
+     FROM episodes e WHERE e.user = ? AND e.start >= ? ORDER BY e.start`
+  ).bind(user, from).all()).results;
+  const eps = rows.map((r) => {
+    const s = Date.parse(r.start), t = tzParts(new Date(s));
+    return { id: r.id, s, e: Date.parse(r.end), min: Number(r.duration_min) || 0, evidence: r.evidence || '',
+      hasClip: r.clips > 0, slot: `${t.year}-${t.month}-${t.day}/${Math.floor(Number(t.hour) / SLOT_HOURS)}` };
+  }).filter((x) => isFinite(x.s));
+  const decided = classifyEvidence(eps, now, st);
+  const ids = Object.keys(decided);
+  if (!ids.length) return;
+  const drop = ids.filter((id) => decided[id] === 'short' || decided[id] === 'counted');
+  for (let i = 0; i < drop.length; i += 50) {
+    const part = drop.slice(i, i + 50);
+    const clips = (await env.DB.prepare(
+      `SELECT key FROM clips WHERE episode_id IN (${part.map(() => '?').join(',')})`
+    ).bind(...part).all()).results;
+    for (let j = 0; j < clips.length; j += 500) await deleteClipRows(env, clips.slice(j, j + 500));
+  }
+  const stmts = ids.map((id) => env.DB.prepare(
+    `UPDATE episodes SET evidence = ?, clip_count = ${drop.includes(id) ? 0 : 'clip_count'} WHERE id = ?`
+  ).bind(decided[id], id));
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+}
+
 async function eraseAllData(env) {
   await ensureSchema(env);
   const out = { r2Deleted: 0, r2More: false, google: null };
