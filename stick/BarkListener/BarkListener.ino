@@ -52,6 +52,7 @@
   PC view
     On the same Wi-Fi, open  http://barklistener.local  in a browser
     (or http://<IP shown on the info screen>).
+    "Check for update" on that page checks the website right away and installs a newer version.
 */
 
 #include <M5Unified.h>
@@ -570,6 +571,8 @@ static long     fwLatest = 0;
 static long     fwSize = 0;
 static char     fwSha[65] = "";
 static uint32_t lastOtaTry = 0;
+volatile bool updateAsk = false;     // "Check for update" button on the PC page
+const char* volatile updMsg = "";
 
 long jsonNum(const String& b, const char* key) {
   int i = b.indexOf(key);
@@ -745,6 +748,15 @@ void uploadTask(void*) {
     // Check in every 5 min (every 20 s until linked), between files.
     uint32_t every = linked ? 300000 : 20000;
     if (!segOpen && (lastHelloMs == 0 || millis() - lastHelloMs > every)) sayHello();
+    if (!segOpen && updateAsk) {         // button on the PC page: check now, skip the hourly wait
+      updateAsk = false;
+      updMsg = "Checking...";
+      sayHello();
+      if (lastHelloCode != 200) updMsg = "Could not reach the website";
+      else if (!(fwLatest > FW_VERSION && fwSize > 0 && fwSha[0])) updMsg = "Already the newest version";
+      else if (recording) updMsg = "Recording now - try again when it stops";
+      else { updMsg = "Updating... the Stick restarts in about a minute"; if (!doUpdate()) updMsg = "Update failed - old version kept"; }
+    }
     if (!segOpen && updateDue()) doUpdate();
     if (xQueueReceive(dataQ, &b, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
     if (segOpen && (b->clipNo != segClip || b->part != segPart)) endSegment(false, 0, 0);
@@ -967,6 +979,7 @@ button.on{background:#0a5;border-color:#0a5}
 <div class="set">Sensitivity<select id="sens"><option value="0">HIGH</option><option value="1">MED</option><option value="2">LOW</option></select>
 Screen off after<select id="tmo"><option value="0">Never</option><option value="1">30 sec</option><option value="2">1 min</option><option value="3">5 min</option><option value="4">15 min</option></select>
 <span id="saved"></span></div>
+<div class="set">Version <b id="ver">-</b> <button id="upd">Check for update</button> <span id="um"></span></div>
 </div><script>
 let loaded=false;
 ['sens','tmo'].forEach(id=>document.getElementById(id).onchange=async()=>{
@@ -974,8 +987,10 @@ const q='sens='+document.getElementById('sens').value+'&tmo='+document.getElemen
 try{await fetch('/set?'+q,{method:'POST'});document.getElementById('saved').textContent='Saved';
 setTimeout(()=>document.getElementById('saved').textContent='',2000);}catch(e){}});
 let sc=0;const g=document.getElementById('g'),x=g.getContext('2d');
-document.querySelectorAll('button').forEach(b=>b.onclick=()=>{sc=+b.dataset.s;
-document.querySelectorAll('button').forEach(o=>o.classList.toggle('on',o===b));});
+document.querySelectorAll('.btns button').forEach(b=>b.onclick=()=>{sc=+b.dataset.s;
+document.querySelectorAll('.btns button').forEach(o=>o.classList.toggle('on',o===b));});
+document.getElementById('upd').onclick=async()=>{document.getElementById('um').textContent='Checking...';
+try{await fetch('/update',{method:'POST'});}catch(e){}};
 const Y=d=>{d=Math.max(-90,Math.min(-10,d));return(-10-d)/80*(g.height-1)};
 const P=d=>Math.max(0,Math.min(100,(d+90)/80*100));
 async function tick(){try{const r=await fetch('/status?s='+sc);const j=await r.json();
@@ -994,6 +1009,8 @@ const n=j.h.length,w=g.width/n;
 j.h.forEach((c,i)=>{const v=Math.floor(c/4)-100,f=c%4;if(v<=-100)return;
 x.fillStyle=f&2?'#f33':f&1?'#f90':'#0c0';const y=Y(v);x.fillRect(i*w,y,Math.ceil(w),g.height-y);});
 x.fillStyle='#ff0';const ty=Y(j.trig);for(let i=0;i<g.width;i+=18)x.fillRect(i,ty,9,2);
+document.getElementById('ver').textContent='v'+j.fw+(j.fwl>j.fw?' (v'+j.fwl+' available)':'');
+if(j.um)document.getElementById('um').textContent=j.um;
 document.getElementById('info').textContent='Code '+j.code+(j.linked?' (linked)':' (NOT linked)')+' | Barks '+j.barks+' | Clips '+j.clips+' | Uploads '+j.up+' ok, '+j.fail+' failed | Signal '+j.rssi+' dBm | IP '+j.ip;
 }catch(e){document.getElementById('dot').style.background='#f33';}}
 setInterval(tick,500);tick();
@@ -1004,17 +1021,18 @@ void handleRoot() { server.send_P(200, "text/html", PAGE); }
 void handleStatus() {
   int s = scaleIdx;
   if (server.hasArg("s")) { s = server.arg("s").toInt(); if (s < 0 || s > 2) s = 0; }
-  static char js[2600];
+  static char js[2700];
   uint16_t c; uint32_t secs;
   const char* w = statusWord(&c, &secs);
   bool failNow = lastHttp != 0 && (lastHttp < 200 || lastHttp > 299);
   int n = snprintf(js, sizeof(js),
     "{\"st\":\"%s\",\"t\":%lu,\"lvl\":%d,\"trig\":%d,\"barks\":%lu,\"clips\":%lu,"
-    "\"up\":%lu,\"fail\":%lu,\"fail_now\":%d,\"rssi\":%d,\"ip\":\"%s\",\"code\":\"%s\",\"linked\":%d,\"sens\":%d,\"tmo\":%d,\"h\":[",
+    "\"up\":%lu,\"fail\":%lu,\"fail_now\":%d,\"rssi\":%d,\"ip\":\"%s\",\"code\":\"%s\",\"linked\":%d,\"sens\":%d,\"tmo\":%d,\"fw\":%d,\"fwl\":%ld,\"um\":\"%s\",\"h\":[",
     w, (unsigned long)secs, (int)lroundf(levelDb), (int)lroundf(trigDb),
     (unsigned long)barks, (unsigned long)clipsDone, (unsigned long)upOk,
     (unsigned long)upFail, failNow ? 1 : 0, (int)WiFi.RSSI(),
-    WiFi.localIP().toString().c_str(), devCode, linked ? 1 : 0, (int)sensIdx, (int)timeoutIdx);
+    WiFi.localIP().toString().c_str(), devCode, linked ? 1 : 0, (int)sensIdx, (int)timeoutIdx,
+    (int)FW_VERSION, fwLatest, (const char*)updMsg);
   for (int i = 0; i < GW && n < (int)sizeof(js) - 8; i++) {
     int idx = (hhead[s] + i) % GW;
     int code = (hist[s][idx] + 100) * 4 + (hflag[s][idx] & 3);
@@ -1033,11 +1051,18 @@ void handleSet() {
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
+void handleUpdate() {
+  updateAsk = true;
+  updMsg = "Checking...";
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
 void startNetServices() {
   MDNS.begin(HOSTNAME);
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
   server.on("/set", HTTP_POST, handleSet);
+  server.on("/update", HTTP_POST, handleUpdate);
   server.begin();
   MDNS.addService("http", "tcp", 80);
   Serial.printf("Wi-Fi connected. Open http://%s.local or http://%s\n",
