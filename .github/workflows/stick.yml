@@ -49,6 +49,12 @@ jobs:
             --output-dir out stick/BarkListener
           ls -l out
           cp out/BarkListener.ino.bin BarkStick.bin
+          # Extra files for flashing by USB from a browser (keeps the Stick's saved Wi-Fi and key):
+          # 0x1000 bootloader, 0x8000 partitions, 0xe000 boot_app0, 0x10000 BarkStick.bin
+          cp out/BarkListener.ino.bootloader.bin BarkStick-bootloader.bin
+          cp out/BarkListener.ino.partitions.bin BarkStick-partitions.bin
+          cp "$(find "$HOME/.arduino15/packages/m5stack" -name boot_app0.bin | head -1)" BarkStick-boot_app0.bin
+          ls -l BarkStick*.bin
 
       - name: Publish to the "stick" release
         env:
@@ -60,5 +66,5 @@ jobs:
             gh release create stick --title "Bark Stick firmware" --notes "Newest Bark Stick firmware." --latest=false
           fi
           printf '{"v":%s,"sha":"%s","size":%s}\n' "${{ github.run_number }}" "$SHA" "$SIZE" > BarkStick.json
-          gh release upload stick BarkStick.bin BarkStick.json --clobber
+          gh release upload stick BarkStick.bin BarkStick.json BarkStick-bootloader.bin BarkStick-partitions.bin BarkStick-boot_app0.bin --clobber
           gh release edit stick --notes "Version ${{ github.run_number }} sha256 $SHA size $SIZE, built from ${GITHUB_SHA::7}."
