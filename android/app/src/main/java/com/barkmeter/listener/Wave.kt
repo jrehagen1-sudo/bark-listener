@@ -42,6 +42,7 @@ class WaveWaker(private val ctx: Context) : SensorEventListener {
         val t = HandlerThread("wave").apply { start() }
         thread = t
         sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL, Handler(t.looper))
+        Live.log("Wave to wake on (" + sensor.name + if (sensor.isWakeUpSensor) ", wake-up)" else ")")
     }
 
     fun stop() {
@@ -60,7 +61,9 @@ class WaveWaker(private val ctx: Context) : SensorEventListener {
         }
         val wasWave = nearAt > 0 && now - nearAt <= WAVE_MS
         nearAt = 0
-        if (!wasWave || pm.isInteractive || now - lastWake < COOLDOWN_MS) return
+        if (!wasWave) return
+        Live.log("Wave seen, screen " + if (pm.isInteractive) "on" else "off")
+        if (pm.isInteractive || now - lastWake < COOLDOWN_MS) return
         lastWake = now
         wake()
     }
