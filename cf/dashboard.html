@@ -29,8 +29,9 @@
   @media (max-width:760px){.grid{grid-template-columns:1fr}}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px;min-width:0}
   .card h2{font-size:15px;margin:0 0 10px}
-  .findings{margin:0;padding-left:18px}
-  .findings li{margin:4px 0}
+  table.findings{width:auto}
+  .findings td{padding:1px 0;border:0;white-space:normal;vertical-align:top}
+  .findings td:first-child{padding-right:12px;color:var(--muted);white-space:nowrap}
   svg text{font:10px system-ui,sans-serif;fill:var(--muted)}
   .legend{font-size:12px;color:var(--muted);display:flex;gap:14px;margin-top:6px;flex-wrap:wrap}
   .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
@@ -66,6 +67,13 @@
   .mhead b{font-size:22px;color:var(--accent)}
   .mtrack{height:12px;background:#eceff3;border-radius:99px;overflow:hidden;margin:8px 0 4px}
   .mfill{height:100%;background:var(--accent);border-radius:99px}
+  .settings{padding:0;background:none;border:0}
+  .settings summary{display:inline-block;list-style:none;cursor:pointer;font-weight:600;border:1px solid var(--line);border-radius:8px;padding:8px 14px;background:#fff}
+  .settings summary::-webkit-details-marker{display:none}
+  .settings summary::before{content:'▸ '}
+  .settings[open]{background:var(--panel);border:1px solid var(--line);padding:16px}
+  .settings[open] summary::before{content:'▾ '}
+  @media print{.settings{display:none}}
   tr.sumrow td{color:var(--muted);font-size:13px;background:#fafbfc}
 </style>
 </head>
@@ -120,7 +128,7 @@
 
   <div class="card">
     <h2>Key findings</h2>
-    <ul class="findings" id="findings"><li class="muted">Loading…</li></ul>
+    <table class="findings"><tbody id="findings"><tr><td class="muted">Loading…</td></tr></tbody></table>
   </div>
 
   <div class="card">
@@ -161,8 +169,9 @@
     <div class="legend"><span>Line breaks when barking stops · a dot is a short bark</span><span><i style="background:var(--shade);border:1px solid var(--line)"></i>Quiet hours</span></div>
   </div>
 
-  <div class="card">
-    <h2>Report details</h2>
+  <details class="card settings">
+    <summary>Settings</summary>
+    <h2 style="margin-top:12px">Report details</h2>
     <p class="muted" style="margin-top:0">These appear on the first page of the PDF.</p>
     <div class="form">
       <label>Prepared by<input id="preparedBy" placeholder="Your full name"></label>
@@ -182,7 +191,7 @@
       <label>Quiet hours end (0–23)<input id="quietEnd" type="number" min="0" max="23"></label>
     </div>
     <div style="margin-top:12px"><button id="saveDetails">Save details</button><span id="msg"></span></div>
-  </div>
+  </details>
 
 </main>
 
@@ -244,7 +253,7 @@
       [T.episodes, 'Bark clusters (any length)']
     ];
     $('kpis').innerHTML = kp.map(k => '<div class="kpi"><b>' + esc(k[0]) + '</b><span>' + esc(k[1]) + '</span></div>').join('');
-    $('findings').innerHTML = stats.findings.map(f => '<li>' + esc(f) + '</li>').join('');
+    $('findings').innerHTML = stats.findings.map(f => '<tr><td>' + esc(f[0]) + '</td><td>' + esc(f[1]) + '</td></tr>').join('');
     renderOrdinance(stats.ordinance);
     renderSessions(stats.barkSessions);
 
@@ -527,7 +536,7 @@
       showClients();
       render(); renderTimeline(); showLive(); renderMeter();
     } catch (e) {
-      $('findings').innerHTML = '<li>Could not load data: ' + esc(e.message || e) + '</li>';
+      $('findings').innerHTML = '<tr><td>Could not load data: ' + esc(e.message || e) + '</td></tr>';
     } finally { $('refresh').disabled = false; }
   }
 

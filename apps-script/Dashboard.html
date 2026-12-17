@@ -28,8 +28,9 @@
   @media (max-width:760px){.grid{grid-template-columns:1fr}}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px;min-width:0}
   .card h2{font-size:15px;margin:0 0 10px}
-  .findings{margin:0;padding-left:18px}
-  .findings li{margin:4px 0}
+  table.findings{width:auto}
+  .findings td{padding:1px 0;border:0;white-space:normal;vertical-align:top}
+  .findings td:first-child{padding-right:12px;color:var(--muted);white-space:nowrap}
   svg text{font:10px system-ui,sans-serif;fill:var(--muted)}
   .legend{font-size:12px;color:var(--muted);display:flex;gap:14px;margin-top:6px;flex-wrap:wrap}
   .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
@@ -99,7 +100,7 @@
 
   <div class="card">
     <h2>Key findings</h2>
-    <ul class="findings" id="findings"><li class="muted">Loading…</li></ul>
+    <table class="findings"><tbody id="findings"><tr><td class="muted">Loading…</td></tr></tbody></table>
   </div>
 
   <div class="card">
@@ -238,7 +239,7 @@
       [T.episodes, 'Bark clusters (any length)']
     ];
     $('kpis').innerHTML = kp.map(k => '<div class="kpi"><b>' + esc(k[0]) + '</b><span>' + esc(k[1]) + '</span></div>').join('');
-    $('findings').innerHTML = stats.findings.map(f => '<li>' + esc(f) + '</li>').join('');
+    $('findings').innerHTML = stats.findings.map(f => '<tr><td>' + esc(f[0]) + '</td><td>' + esc(f[1]) + '</td></tr>').join('');
     renderOrdinance(stats.ordinance);
     renderSessions(stats.barkSessions);
 
@@ -457,7 +458,7 @@
       DETAILS.forEach(k => { $(k).value = data.settings[k]; });
       render(); renderTimeline(); showLive(); updateListenerLink();
     } catch (e) {
-      $('findings').innerHTML = '<li>Could not load data: ' + esc(e.message || e) + '</li>';
+      $('findings').innerHTML = '<tr><td>Could not load data: ' + esc(e.message || e) + '</td></tr>';
     } finally { $('refresh').disabled = false; }
   }
 

@@ -183,23 +183,31 @@
     return out;
   }
 
+  /* Compact findings: [label, result] rows. */
+  function dShort(t) { const d = new Date(t); return d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + (d.getMonth() + 1) + '/' + d.getDate(); }
+  function tRange(a, b) {
+    const x = fmtTime(a), y = fmtTime(b);
+    return x.slice(-2) === y.slice(-2) ? x.slice(0, -3) + '–' + y : x + '–' + y;
+  }
+  function hRange(h) {
+    const a = h, b = (h + 1) % 24, ap = (v) => (v < 12 ? 'AM' : 'PM'), n = (v) => v % 12 || 12;
+    return ap(a) === ap(b) ? n(a) + '–' + n(b) + ' ' + ap(b) : n(a) + ' ' + ap(a) + '–' + n(b) + ' ' + ap(b);
+  }
+  function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+
   function ordinanceLines(o) {
     const out = [];
     if (o.incMet) {
-      out.push('Incessant barking: limit exceeded. ' + o.incessant.length + ' continuous episode' + (o.incessant.length === 1 ? '' : 's') +
-        ' lasted ' + o.incLim + ' minutes or longer (longest ' + fmtDur(o.longest.durationMin) + ', ' + fmtDate(o.longest.s) + ', ' +
-        fmtTime(o.longest.s) + ' – ' + fmtTime(o.longest.e) + ').');
+      out.push(['Continuous episodes', o.incessant.length + ' at ' + o.incLim + '+ min (longest ' + fmtDur(o.longest.durationMin) + ', ' +
+        dShort(o.longest.s) + ', ' + tRange(o.longest.s, o.longest.e) + ')']);
     } else {
-      out.push('Incessant barking: not exceeded. No continuous episode reached ' + o.incLim + ' minutes' +
-        (o.longest ? ' (longest ' + fmtDur(o.longest.durationMin) + ').' : '.'));
+      out.push(['Continuous episodes', 'None at ' + o.incLim + '+ min' + (o.longest ? ' (longest ' + fmtDur(o.longest.durationMin) + ')' : '')]);
     }
     if (o.intMet) {
-      out.push('Intermittent barking: limit exceeded in ' + o.intermittent.length + ' separate ' + o.winHours + '-hour period' +
-        (o.intermittent.length === 1 ? '' : 's') + '. The highest total was ' + fmtDur(o.best.total) + ' of barking within ' +
-        o.winHours + ' hours, starting ' + fmtDate(o.best.start) + ' at ' + fmtTime(o.best.start) + '.');
+      out.push(['Max intermittent', fmtDur(o.best.total) + ' per ' + o.winHours + ' hr (limit ' + o.intLim + '); exceeded in ' +
+        plural(o.intermittent.length, 'period') + ', from ' + dShort(o.best.start) + ' ' + fmtTime(o.best.start)]);
     } else {
-      out.push('Intermittent barking: not exceeded. The highest total in any ' + o.winHours + '-hour period was ' +
-        fmtDur(o.best.total) + ' (limit ' + o.intLim + ' minutes).');
+      out.push(['Max intermittent', fmtDur(o.best.total) + ' per ' + o.winHours + ' hr (limit ' + o.intLim + ')']);
     }
     return out;
   }
@@ -207,30 +215,24 @@
   function findings(st) {
     const T = st.totals, s = st.settings, out = [];
     const sm = Number(s.sustainedMinutes);
-    if (!T.episodes) { out.push('No barking was detected during the selected period.'); return out; }
+    if (!T.episodes) { out.push(['Barking', 'None detected']); return out; }
     ordinanceLines(st.ordinance).forEach(l => out.push(l));
     const bs = st.barkSessions;
     if (bs.length) {
       const big = bs.reduce((a, x) => (x.barkingMin > a.barkingMin ? x : a), bs[0]);
-      out.push('Barking came in ' + bs.length + ' session' + (bs.length === 1 ? '' : 's') + ' (bursts less than ' +
-        (Number(s.sessionGapMinutes) || 30) + ' minutes apart grouped together). The largest ran from ' + fmtDate(big.s) + ' ' +
-        fmtTime(big.s) + ' to ' + fmtTime(big.e) + ': ' + big.bursts + ' burst' + (big.bursts === 1 ? '' : 's') + ', ' + fmtDur(big.barkingMin) + ' of barking.');
+      out.push(['Sessions', bs.length + ' (bursts <' + (Number(s.sessionGapMinutes) || 30) + ' min apart grouped)']);
+      out.push(['Largest session', dShort(big.s) + ', ' + tRange(big.s, big.e) + ', ' + plural(big.bursts, 'burst') + ', ' + fmtDur(big.barkingMin)]);
     }
-    out.push(T.sustained + ' sustained barking episode' + (T.sustained === 1 ? '' : 's') + ' (' + sm +
-      ' minutes or longer) ' + (T.sustained === 1 ? 'was' : 'were') + ' recorded, totaling ' + fmtDur(T.sustainedMin) + ' of barking.');
-    if (T.daysMonitored) out.push('Sustained barking occurred on ' + T.daysWithSustained + ' of ' + T.daysMonitored +
-      ' monitored day' + (T.daysMonitored === 1 ? '' : 's') + ' (' + Math.round(T.daysWithSustained / T.daysMonitored * 100) + '%).');
-    if (T.longest) out.push('The longest episode lasted ' + fmtDur(T.longest.durationMin) + ', on ' + fmtDate(T.longest.s) +
-      ' from ' + fmtTime(T.longest.s) + ' to ' + fmtTime(T.longest.e) + '.');
-    if (T.sustained) out.push('Average sustained episode length: ' + fmtDur(T.avgSustainedMin) + '.');
-    if (T.quietSustained) out.push(T.quietSustained + ' sustained episode' + (T.quietSustained === 1 ? '' : 's') +
-      ' fell during quiet hours (' + hourLabel(Number(s.quietStart)) + ' – ' + hourLabel(Number(s.quietEnd)) + '), totaling ' +
-      fmtDur(T.quietMin) + ' of night-time barking.');
-    if (T.peakHour >= 0) out.push('Barking was most concentrated between ' + hourLabel(T.peakHour) + ' and ' +
-      hourLabel((T.peakHour + 1) % 24) + ' (' + fmtDur(T.peakHourMin) + ' across the period).');
-    out.push(T.episodes + ' bark cluster' + (T.episodes === 1 ? '' : 's') + ' of any length were detected in total (' +
-      fmtDur(T.allMin) + ').');
-    if (T.monitoredHours) out.push('The listening device logged ' + Math.round(T.monitoredHours) + ' hours of monitoring in this period.');
+    out.push(['Sustained episodes', T.sustained + ' at ' + sm + '+ min (' + fmtDur(T.sustainedMin) + ' total)']);
+    if (T.daysMonitored) out.push(['Days w/ sustained', T.daysWithSustained + ' of ' + T.daysMonitored + ' (' +
+      Math.round(T.daysWithSustained / T.daysMonitored * 100) + '%)']);
+    if (T.longest) out.push(['Longest episode', dShort(T.longest.s) + ', ' + tRange(T.longest.s, T.longest.e) + ', ' + fmtDur(T.longest.durationMin)]);
+    if (T.sustained) out.push(['Avg sustained', fmtDur(T.avgSustainedMin)]);
+    if (T.quietSustained) out.push(['Quiet hours', T.quietSustained + ' sustained, ' + fmtDur(T.quietMin) + ' (' +
+      hourLabel(Number(s.quietStart)) + '–' + hourLabel(Number(s.quietEnd)) + ')']);
+    if (T.peakHour >= 0) out.push(['Peak hour', hRange(T.peakHour) + ' (' + fmtDur(T.peakHourMin) + ')']);
+    out.push(['All clusters', T.episodes + ' (' + fmtDur(T.allMin) + ')']);
+    if (T.monitoredHours) out.push(['Monitored', Math.round(T.monitoredHours) + ' hr']);
     return out;
   }
 
@@ -287,12 +289,13 @@
 
     y = heading(doc, 'Key findings', M, y, ink);
     doc.setFontSize(10.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...ink);
+    const labW = st.findings.reduce((a, f) => Math.max(a, doc.getTextWidth(f[0])), 0) + 10;
     st.findings.forEach(f => {
-      const lines = doc.splitTextToSize(f, W - 2 * M - 16);
-      if (y + lines.length * 14 > H - 70) { doc.addPage(); y = M; }
-      doc.setFillColor(...accent); doc.circle(M + 3, y - 3.5, 2, 'F');
-      doc.text(lines, M + 14, y);
-      y += lines.length * 14 + 6;
+      const lines = doc.splitTextToSize(f[1], W - 2 * M - labW);
+      if (y + lines.length * 13 > H - 70) { doc.addPage(); y = M; }
+      doc.setTextColor(...mute); doc.text(f[0], M, y);
+      doc.setTextColor(...ink); doc.text(lines, M + labW, y);
+      y += lines.length * 13 + 2;
     });
 
     // ---- Ordinance check page
