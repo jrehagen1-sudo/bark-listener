@@ -1,5 +1,9 @@
 package com.barkmeter.listener
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.hardware.Sensor
@@ -22,6 +26,8 @@ class WaveWaker(private val ctx: Context) : SensorEventListener {
     companion object {
         private const val WAVE_MS = 1500L      // near → away within this long counts as a wave
         private const val COOLDOWN_MS = 4000L  // ignore further waves for a moment after waking
+        private const val CH_WAKE = "wave"
+        private const val ID_WAKE = 3
 
         /** Set just before the app is opened by a wave, so the app turns the screen on itself. */
         @Volatile var pending = false
@@ -69,7 +75,9 @@ class WaveWaker(private val ctx: Context) : SensorEventListener {
     }
 
     private fun wake() {
-        // Older Android turns the screen on with this; newer Android may need the app instead.
+        Live.log("Waking the screen")
+        pending = true
+        // 1) Older Android turns the screen on with this wake lock.
         try {
             @Suppress("DEPRECATION")
             pm.newWakeLock(
@@ -78,14 +86,43 @@ class WaveWaker(private val ctx: Context) : SensorEventListener {
             ).acquire(3000)
         } catch (_: Exception) {
         }
-        // Show the live meter (allowed from the background when "Display over other apps" is on).
+        // 2) A silent full-screen notification opens the app over a sleeping screen, the way alarm apps do.
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        try {
+            nm.createNotificationChannel(NotificationChannel(CH_WAKE, "Wave to wake", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Turns the screen on when you wave over the phone"
+                setSound(null, null); enableVibration(false)
+            })
+            val open = PendingIntent.getActivity(
+                ctx, 3, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(ctx, CH_WAKE)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("Bark Meter")
+                .setContentText("Showing the live meter")
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setFullScreenIntent(open, true)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(ID_WAKE, n)
+        } catch (_: Exception) {
+        }
+        // 3) Open the app directly as well (allowed when "Display over other apps" is on).
         if (Settings.canDrawOverlays(ctx)) {
-            pending = true
             try {
                 ctx.startActivity(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (_: Exception) {
-                pending = false
             }
         }
+        val h = Handler(thread?.looper ?: return)
+        h.postDelayed({
+            Live.log(if (pm.isInteractive) "Screen woke" else "Screen stayed off")
+        }, 2000)
+        h.postDelayed({
+            try { nm.cancel(ID_WAKE) } catch (_: Exception) {}
+            pending = false
+        }, 8000)
     }
 }
