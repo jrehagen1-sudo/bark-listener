@@ -76,6 +76,30 @@ class MainActivity : Activity() {
         handleAutoStart(intent)
     }
 
+    /** Opened by a wave over the sensor: turn the screen on and show over the lock screen, this time only. */
+    override fun onStart() {
+        if (WaveWaker.pending) {
+            WaveWaker.pending = false
+            showForWave(true)
+        }
+        super.onStart()
+    }
+
+    override fun onStop() {
+        showForWave(false)
+        super.onStop()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun showForWave(on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(on); setTurnScreenOn(on)
+        } else {
+            val f = android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (on) window.addFlags(f) else window.clearFlags(f)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         render()
