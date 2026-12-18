@@ -23,7 +23,7 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
   Green LED
     slow blink = not linked yet / website not reachable
     solid      = linked and listening
-    fast blink = barking heard / recording
+    flickering = barking heard / recording (mostly lit, quick dark blinks)
 
   Updates
     Once an hour (when not recording) it downloads pi/barkpi.py from the
@@ -38,7 +38,7 @@ import array, json, math, os, queue, secrets, subprocess, sys, threading, time
 import urllib.request, urllib.error
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 1
+VERSION = 2
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -119,8 +119,7 @@ class Led(threading.Thread):
                 except OSError:
                     pass
                 break
-        # On the Pi Zero the LED is wired backwards: brightness 0 = lit.
-        self.on_val, self.off_val = "0", "1"
+        self.on_val, self.off_val = "1", "0"     # checked on a Zero W: 1 = lit
 
     def set(self, on):
         if self.path:
@@ -135,8 +134,8 @@ class Led(threading.Thread):
             m = self.mode
             if m == "solid":
                 self.set(True)
-            elif m == "fast":
-                self.set(t % 2 == 0)
+            elif m == "fast":                       # barking: lit, with quick dark flickers
+                self.set(t % 4 != 0)
             else:                                   # slow: 1 s on, 1 s off
                 self.set((t // 10) % 2 == 0)
             t += 1
