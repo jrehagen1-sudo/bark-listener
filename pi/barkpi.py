@@ -49,7 +49,7 @@ import urllib.request, urllib.error, urllib.parse, html
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 3
+VERSION = 4
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -69,6 +69,7 @@ HIST_POINTS = 120
 HIST_BLOCKS = [5, 50, 300]          # 100 ms blocks per graph point: 1 MIN, 10 MIN, 1 HR
 AP_IP = "10.42.0.1"                 # NetworkManager's address for a shared (hotspot) connection
 AP_CON = "BarkPiSetup"
+TEST_DIR = "/var/lib/barkpi/tests"
 UPDATE_URL = "https://raw.githubusercontent.com/jrehagen1-sudo/bark-listener/main/pi/barkpi.py"
 UPDATE_EVERY = 3600                 # look for a newer barkpi.py once an hour
 
@@ -250,7 +251,13 @@ class Listener:
         # history: (max dB, flags) per point; flags 1 = loud, 2 = recording
         self.hist = [[] for _ in HIST_BLOCKS]
         self.acc = [[-100.0, 0, 0] for _ in HIST_BLOCKS]
+        self.test = None                    # bytearray while a test clip is being recorded
+        self.test_spikes = []
         self.set_sens(sens)
+
+    def start_test(self):
+        if self.test is None:
+            self.test, self.test_spikes, self.test_t0 = bytearray(), [], None
 
     def set_sens(self, sens):
         self.sens = max(0, min(2, sens))
@@ -348,6 +355,27 @@ class Listener:
             self.start_clip(now)
         if self.recording:
             self.add_block(raw, now, spike_blocks, db)
+
+        if self.test is not None:
+            if self.test_t0 is None:
+                self.test_t0 = now
+            self.test += raw
+            if spike_blocks:
+                self.test_spikes.append(round((now - self.test_t0) / 1000, 1))
+            if len(self.test) >= 300 * BLOCK_SAMPLES * 2:          # 30 s
+                name = time.strftime("test-%Y%m%d-%H%M%S.wav")
+                try:
+                    os.makedirs(TEST_DIR, exist_ok=True)
+                    open(os.path.join(TEST_DIR, name), "wb").write(wav_bytes(bytes(self.test)))
+                    json.dump({"spikes": self.test_spikes, "sens": self.sens},
+                              open(os.path.join(TEST_DIR, name[:-4] + ".json"), "w"))
+                    files = sorted(f for f in os.listdir(TEST_DIR) if f.endswith(".wav"))
+                    for old in files[:-10]:                          # keep the newest 10
+                        os.remove(os.path.join(TEST_DIR, old))
+                    log(f"Saved test clip {name}: {len(self.test_spikes)} bark spikes")
+                except OSError as e:
+                    log("Test clip not saved: " + str(e))
+                self.test = None
 
         for k, n in enumerate(HIST_BLOCKS):
             a = self.acc[k]
@@ -497,6 +525,9 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <div class='big' id='lvl'>--</div><div class='dim' id='state'></div>
 <div class='row' id='scales'></div><canvas id='g' width='480' height='160'></canvas>
 <table id='info'></table>
+<h3>Test clip</h3><button id='rec' style='background:#36c'>Record 30 s test clip</button>
+<div class='dim' id='recmsg'>Records what the mic hears for 30 s while listening goes on. Download it and send it to Claude for tuning.</div>
+<div id='tests'></div>
 <h3>Sensitivity</h3><div class='row' id='sens'></div>
 <button id='upd'>Check for update</button><div class='dim' id='updmsg'></div>
 <button id='wifi' style='background:#a62'>Change Wi-Fi</button>
@@ -516,7 +547,10 @@ async function tick(){try{const j=await (await fetch('/status')).json();last=j;
   ['Barks heard',j.barks],['Recordings',j.clips],['Uploads',j.up_ok+' ok, '+j.up_fail+' failed'+(j.queue?' ('+j.queue+' waiting)':'')],
   ['Wi-Fi',j.ssid+' ('+j.signal+'%)'],['Address',j.ip],['Version',j.version]].map(r=>'<tr><td class=dim>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('');
  btns($('scales'),SC,scale,i=>{scale=i;tick();});
+ $('rec').disabled=j.test_left>0;$('rec').textContent=j.test_left>0?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
+ $('tests').innerHTML=j.tests.map(t=>'<div><a style="color:#4cf" href="/tests/'+t.name+'" download>'+t.name+'</a> <span class=dim>'+t.spikes+' bark spikes</span></div>').join('');
  btns($('sens'),SN,j.sens,async i=>{await fetch('/set?sens='+i,{method:'POST'});tick();});draw(j);}catch(e){$('state').textContent='No connection to the Pi';}}
+$('rec').onclick=async()=>{await fetch('/test',{method:'POST'});};
 $('upd').onclick=async()=>{$('updmsg').textContent='Checking...';try{$('updmsg').textContent=await (await fetch('/update',{method:'POST'})).text();}catch(e){$('updmsg').textContent='Restarting...';}};
 $('wifi').onclick=async()=>{if(!confirm('Start Wi-Fi setup? The Pi leaves this network and opens the hotspot %AP%.'))return;
  await fetch('/wifisetup',{method:'POST'});document.body.innerHTML='<h2>Wi-Fi setup started</h2><p>On your phone, join <b>%AP%</b>. A setup page opens (or go to %APIP%).</p>';};
@@ -571,8 +605,15 @@ def run_web(lis, cloud, wifi):
                      "barking": lis.bark_active, "recording": lis.recording, "barks": lis.barks, "clips": lis.clips,
                      "up_ok": cloud.up_ok, "up_fail": cloud.up_fail, "queue": cloud.q.qsize(),
                      "linked": cloud.linked, "sens": lis.sens, "ssid": wifi.ssid, "signal": wifi.signal,
-                     "ip": wifi.ip, "hist": lis.hist}
+                     "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
+                     "test_left": 0 if lis.test is None else 30 - len(lis.test) // (SAMPLE_RATE * 2)}
                 return self.send(200, json.dumps(j), "application/json")
+            if path.startswith("/tests/"):
+                name = os.path.basename(path)
+                fp = os.path.join(TEST_DIR, name)
+                if name.endswith(".wav") and os.path.isfile(fp):
+                    return self.send(200, open(fp, "rb").read(), "audio/wav",
+                                     {"Content-Disposition": f'attachment; filename="{name}"'})
             self.send(404, "Not found", "text/plain")
 
         def do_POST(self):
@@ -593,6 +634,9 @@ def run_web(lis, cloud, wifi):
                     lis.set_sens(int(q["sens"][0]))
                     save_conf("sens", str(lis.sens))
                 return self.send(200, "ok", "text/plain")
+            if path.path == "/test":
+                lis.start_test()
+                return self.send(200, "ok", "text/plain")
             if path.path == "/update":
                 return self.send(200, try_update(lis), "text/plain")
             if path.path == "/wifisetup":
@@ -608,6 +652,21 @@ def run_web(lis, cloud, wifi):
         return
     log("Local page on port 80")
     srv.serve_forever()
+
+
+def list_tests():
+    out = []
+    try:
+        for f in sorted(os.listdir(TEST_DIR), reverse=True):
+            if f.endswith(".wav"):
+                try:
+                    n = len(json.load(open(os.path.join(TEST_DIR, f[:-4] + ".json")))["spikes"])
+                except Exception:
+                    n = "?"
+                out.append({"name": f, "spikes": n})
+    except OSError:
+        pass
+    return out
 
 
 def save_conf(key, value):
