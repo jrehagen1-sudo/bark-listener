@@ -49,7 +49,7 @@ import urllib.request, urllib.error, urllib.parse, html
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 4
+VERSION = 5
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -58,9 +58,8 @@ MAX_PARTS = 30                      # 30 x 10 s = 5 min
 TRIGGER_MS = 10000
 GAP_MS = 3000
 STOP_QUIET_MS = 30000
-MIN_TRIGGER_DB = -50.0
-SENS_DB = [10.0, 15.0, 20.0]
-SENS_HZ = [1200.0, 1500.0, 1700.0]
+MIN_TRIGGER_DB = -58.0
+SENS_DB = [8.0, 11.0, 14.0]       # dB above the noise floor (HIGH, MED, LOW)
 SPIKE_MAX_BLOCKS = 3
 SPIKES_NEEDED = 3
 SPIKE_WINDOW_MS = 5000
@@ -237,7 +236,7 @@ class Listener:
     def __init__(self, cloud, led, sens):
         self.cloud, self.led, self.sens = cloud, led, sens
         self.floor = -60.0
-        self.run_blocks = self.run_high = 0
+        self.run_blocks = 0
         self.spikes = [0] * SPIKES_NEEDED
         self.spike_head = 0
         self.bark_active = False
@@ -261,8 +260,6 @@ class Listener:
 
     def set_sens(self, sens):
         self.sens = max(0, min(2, sens))
-        w = 2.0 * math.pi * SENS_HZ[self.sens] / SAMPLE_RATE
-        self.high_ratio = 2.0 * (1.0 - math.cos(w))
 
     def start_clip(self, now):
         self.recording = True
@@ -312,12 +309,11 @@ class Listener:
         if sys.byteorder != "little":
             s.byteswap()
         n = len(s)
-        mean = sum(s) / n
-        acc = sum(x * x for x in s) - n * mean * mean
+        # Level of the sample-to-sample change ("first difference"). That works as a treble filter:
+        # it drops hum, wind and traffic rumble (tuned Dec 2026 on a real test clip, where low rumble
+        # hid barks that stood 15+ dB above the noise in this measure).
         dacc = sum((b - a) * (b - a) for a, b in zip(s, s[1:]))
-        rms = math.sqrt(max(acc, 0.0) / n)
-        ratio = dacc / acc if acc > 0 else 0.0
-        db = 20.0 * math.log10(rms / 32768.0 + 1e-6)
+        db = 10.0 * math.log10(dacc / (n - 1) / 1073741824.0 + 1e-12)
 
         f = self.floor
         f = f + (db - f) * 0.3 if db < f else f + 0.02
@@ -325,17 +321,14 @@ class Listener:
         trig = max(self.floor + SENS_DB[self.sens], MIN_TRIGGER_DB)
         self.level, self.trig = db, trig
         loud = db > trig
-        high = ratio >= self.high_ratio
 
         spike_blocks = 0
         if loud:
             self.run_blocks += 1
-            if high:
-                self.run_high += 1
         else:
-            if 1 <= self.run_blocks <= SPIKE_MAX_BLOCKS and self.run_high * 2 >= self.run_blocks:
+            if 1 <= self.run_blocks <= SPIKE_MAX_BLOCKS:
                 spike_blocks = self.run_blocks
-            self.run_blocks = self.run_high = 0
+            self.run_blocks = 0
         if spike_blocks:
             self.barks += 1
             self.spikes[self.spike_head] = now
