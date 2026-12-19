@@ -12,6 +12,10 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
     * starts after 10 s of barking
     * while barking continues, each recording is max 5 minutes, then a new one starts
     * stops after 30 s of quiet (rounded up to the next 10 s file)
+  YAMNet check (Google's sound model, the same one the Android listener uses)
+    Every 10 s part is kept in memory until YAMNet has checked its loudest bark
+    spikes. Only parts YAMNet calls barking are uploaded; the rest are deleted
+    on the Pi and never sent. A recording with no confirmed part sends nothing.
   Audio is sent as 10-second WAV files (8 kHz, 16-bit mono).
 
   Pairing
@@ -44,12 +48,14 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
   Settings (optional) in /etc/barkpi.conf, one per line:  sens=1  mic=plughw:0,0
 """
 
-import array, json, math, os, queue, secrets, subprocess, sys, threading, time
+import array, collections, json, math, os, queue, secrets, subprocess, sys, threading, time
 import urllib.request, urllib.error, urllib.parse, html
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 5
+VERSION = 6
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -69,6 +75,11 @@ HIST_BLOCKS = [5, 50, 300]          # 100 ms blocks per graph point: 1 MIN, 10 M
 AP_IP = "10.42.0.1"                 # NetworkManager's address for a shared (hotspot) connection
 AP_CON = "BarkPiSetup"
 TEST_DIR = "/var/lib/barkpi/tests"
+MIC_RATE = 16000                    # the mic is read at 16 kHz for YAMNet; uploads stay 8 kHz
+YAM_WIN = 15600                     # YAMNet window: 0.975 s at 16 kHz
+YAM_CANDIDATES = 3                  # loudest bark spikes per 10 s part that YAMNet may check
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+EXTRA_FILES = ["yamnet_np.py", "yamnet_pi.npz", "barkpi.service", "install.sh"]
 UPDATE_URL = "https://raw.githubusercontent.com/jrehagen1-sudo/bark-listener/main/pi/barkpi.py"
 UPDATE_EVERY = 3600                 # look for a newer barkpi.py once an hour
 
@@ -221,11 +232,11 @@ class Cloud:
             log("Upload queue full, dropping a file")
 
 
-def wav_bytes(pcm):
+def wav_bytes(pcm, rate=SAMPLE_RATE):
     n = len(pcm)
     h = b"RIFF" + (36 + n).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
     h += (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
-    h += SAMPLE_RATE.to_bytes(4, "little") + (SAMPLE_RATE * 2).to_bytes(4, "little")
+    h += rate.to_bytes(4, "little") + (rate * 2).to_bytes(4, "little")
     h += (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
     h += b"data" + n.to_bytes(4, "little")
     return h + pcm
@@ -252,6 +263,11 @@ class Listener:
         self.acc = [[-100.0, 0, 0] for _ in HIST_BLOCKS]
         self.test = None                    # bytearray while a test clip is being recorded
         self.test_spikes = []
+        self.run_peak = -100.0
+        self.ring = collections.deque(maxlen=12)       # last 1.2 s of 16 kHz blocks (numpy)
+        self.pending_windows = []                      # [blocks still to wait, spike dB]
+        self.part_cands = []                           # (spike dB, 16 kHz window) for this part
+        self.checker = None
         self.set_sens(sens)
 
     def start_test(self):
@@ -268,29 +284,25 @@ class Listener:
         self.seg = bytearray()
         self.seg_blocks = 0
         self.part_loud = 0
-        self.loud_list = []
-        self.clip_loud_blocks = 0
         self.clip_peak = -100.0
+        self.part_cands = []
         log(f"Recording {self.clip_id}")
 
     def end_part(self, last):
-        self.cloud.send("/api/stick/clip", f"clip={self.clip_id}&part={self.part}",
-                        wav_bytes(bytes(self.seg)), "audio/wav")
-        self.loud_list.append(min(255, self.part_loud))
+        cands = sorted(self.part_cands, key=lambda c: -c[0])[:YAM_CANDIDATES]
+        self.checker.submit(Part(self.clip_id, self.part, bytes(self.seg), min(255, self.part_loud),
+                                 [w for _, w in cands], last, self.clip_peak))
         if last:
-            q = (f"clip={self.clip_id}&end=1&parts={self.part + 1}&bark={self.clip_loud_blocks // 10}"
-                 f"&peak={round(self.clip_peak)}&loud={','.join(map(str, self.loud_list))}")
-            self.cloud.send("/api/stick/clip", q)
             log(f"Recording {self.clip_id} ended: {self.part + 1} parts")
             self.clips += 1
         self.part += 1
         self.seg = bytearray()
         self.seg_blocks = 0
         self.part_loud = 0
+        self.part_cands = []
 
     def add_block(self, raw, now, spike_blocks, db):
         if spike_blocks and self.bark_active:
-            self.clip_loud_blocks += spike_blocks
             self.part_loud += spike_blocks
         self.clip_peak = max(self.clip_peak, db)
         self.seg += raw
@@ -304,16 +316,16 @@ class Listener:
                 if not quiet:
                     self.start_clip(now)       # 5 minutes reached while barking goes on
 
-    def process(self, raw, now):
-        s = array.array("h", raw)
-        if sys.byteorder != "little":
-            s.byteswap()
-        n = len(s)
+    def process(self, x16, now):
+        """x16: one 100 ms block of 16 kHz audio (numpy int16)."""
+        x8 = ((x16[0::2].astype(np.int32) + x16[1::2]) // 2).astype("<i2")   # 8 kHz for the detector and uploads
+        raw = x8.tobytes()
+        self.ring.append(x16)
         # Level of the sample-to-sample change ("first difference"). That works as a treble filter:
         # it drops hum, wind and traffic rumble (tuned Dec 2026 on a real test clip, where low rumble
         # hid barks that stood 15+ dB above the noise in this measure).
-        dacc = sum((b - a) * (b - a) for a, b in zip(s, s[1:]))
-        db = 10.0 * math.log10(dacc / (n - 1) / 1073741824.0 + 1e-12)
+        d = np.diff(x8.astype(np.float32))
+        db = 10.0 * math.log10(float(np.dot(d, d)) / len(d) / 1073741824.0 + 1e-12)
 
         f = self.floor
         f = f + (db - f) * 0.3 if db < f else f + 0.02
@@ -325,10 +337,26 @@ class Listener:
         spike_blocks = 0
         if loud:
             self.run_blocks += 1
+            self.run_peak = max(self.run_peak, db)
         else:
             if 1 <= self.run_blocks <= SPIKE_MAX_BLOCKS:
                 spike_blocks = self.run_blocks
+                # cut a YAMNet window around this spike 0.4 s from now (spike near the middle)
+                self.pending_windows.append([4, self.run_peak])
             self.run_blocks = 0
+            self.run_peak = -100.0
+        still = []
+        for pw in self.pending_windows:
+            pw[0] -= 1
+            if pw[0] > 0:
+                still.append(pw)
+            elif self.recording and len(self.ring) == self.ring.maxlen:
+                w = np.concatenate(list(self.ring))[-YAM_WIN:]
+                self.part_cands.append((pw[1], w))
+                if len(self.part_cands) > 12:          # keep memory small: drop the quietest
+                    self.part_cands.sort(key=lambda c: -c[0])
+                    del self.part_cands[YAM_CANDIDATES:]
+        self.pending_windows = still
         if spike_blocks:
             self.barks += 1
             self.spikes[self.spike_head] = now
@@ -352,20 +380,21 @@ class Listener:
         if self.test is not None:
             if self.test_t0 is None:
                 self.test_t0 = now
-            self.test += raw
+            self.test += x16.astype("<i2").tobytes()
             if spike_blocks:
                 self.test_spikes.append(round((now - self.test_t0) / 1000, 1))
-            if len(self.test) >= 300 * BLOCK_SAMPLES * 2:          # 30 s
+            if len(self.test) >= 300 * BLOCK_SAMPLES * 4:          # 30 s at 16 kHz
                 name = time.strftime("test-%Y%m%d-%H%M%S.wav")
                 try:
                     os.makedirs(TEST_DIR, exist_ok=True)
-                    open(os.path.join(TEST_DIR, name), "wb").write(wav_bytes(bytes(self.test)))
+                    open(os.path.join(TEST_DIR, name), "wb").write(wav_bytes(bytes(self.test), MIC_RATE))
                     json.dump({"spikes": self.test_spikes, "sens": self.sens},
                               open(os.path.join(TEST_DIR, name[:-4] + ".json"), "w"))
                     files = sorted(f for f in os.listdir(TEST_DIR) if f.endswith(".wav"))
                     for old in files[:-10]:                          # keep the newest 10
                         os.remove(os.path.join(TEST_DIR, old))
                     log(f"Saved test clip {name}: {len(self.test_spikes)} bark spikes")
+                    self.checker.check_test(os.path.join(TEST_DIR, name))
                 except OSError as e:
                     log("Test clip not saved: " + str(e))
                 self.test = None
@@ -388,6 +417,120 @@ class Listener:
             self.led.mode = "solid"
         else:
             self.led.mode = "slow"
+
+
+# ---------------- YAMNet check before upload ----------------
+class Part:
+    def __init__(self, clip, n, pcm, loud, windows, last, peak):
+        self.clip, self.n, self.pcm, self.loud, self.windows, self.last, self.peak = clip, n, pcm, loud, windows, last, peak
+
+
+class Checker(threading.Thread):
+    """Runs YAMNet on each finished 10 s part. Only parts it calls barking are uploaded."""
+
+    def __init__(self, cloud, threshold):
+        super().__init__(daemon=True)
+        self.cloud, self.threshold = cloud, threshold
+        self.q = queue.Queue(maxsize=120)
+        self.tests = queue.Queue()
+        self.model = None
+        self.error = ""
+        self.confirmed = self.dropped = 0
+        self.last = None                    # (time, score, other label, other score, kept)
+        self.clips = {}                     # clip id -> {"loud": [...], "sent": n, "bark": blocks}
+        try:
+            from yamnet_np import YamNet
+            t = time.time()
+            self.model = YamNet(os.path.join(APP_DIR, "yamnet_pi.npz"))
+            log(f"YAMNet loaded in {time.time() - t:.1f} s")
+        except Exception as e:
+            self.error = "YAMNet not available: " + str(e)[:120]
+            log(self.error + " - nothing will be uploaded until it is")
+
+    def submit(self, part):
+        try:
+            self.q.put_nowait(part)
+        except queue.Full:
+            log("YAMNet is behind; dropping a part unchecked")
+
+    def check_test(self, path):
+        self.tests.put(path)
+
+    def score(self, window):
+        x = window.astype(np.float32) / 32768.0
+        return self.model.bark_score(x)
+
+    def run(self):
+        while True:
+            try:
+                part = self.q.get(timeout=1)
+            except queue.Empty:
+                self.run_tests()
+                continue
+            self.handle(part)
+
+    def handle(self, part):
+        c = self.clips.setdefault(part.clip, {"loud": [], "sent": 0, "bark": 0, "peak": -100.0})
+        kept, best = False, (0.0, "", 0.0)
+        if self.model is not None:
+            for i, w in enumerate(part.windows):
+                if i > 0 and not self.q.empty():
+                    break                       # busy: one check per part is enough to keep up
+                r = self.score(w)
+                if r[0] > best[0] or not best[1]:
+                    best = r
+                if r[0] >= self.threshold:
+                    kept = True
+                    break
+        self.last = (time.strftime("%H:%M:%S"), round(best[0], 2), best[1], round(best[2], 2), kept)
+        while len(c["loud"]) < part.n:
+            c["loud"].append(0)
+        if kept:
+            self.confirmed += 1
+            c["loud"].append(part.loud)
+            c["bark"] += part.loud
+            c["sent"] += 1
+            c["peak"] = max(c["peak"], part.peak)
+            self.cloud.send("/api/stick/clip", f"clip={part.clip}&part={part.n}",
+                            wav_bytes(part.pcm), "audio/wav")
+        else:
+            self.dropped += 1
+            c["loud"].append(0)
+        log(f"YAMNet {part.clip} part {part.n}: bark {best[0]:.2f} "
+            f"(top other: {best[1]} {best[2]:.2f}) -> {'UPLOAD' if kept else 'deleted'}")
+        if part.last:
+            if c["sent"]:
+                q = (f"clip={part.clip}&end=1&parts={part.n + 1}&bark={c['bark'] // 10}"
+                     f"&peak={round(c['peak'])}&loud={','.join(map(str, c['loud']))}")
+                self.cloud.send("/api/stick/clip", q)
+            else:
+                log(f"Recording {part.clip}: YAMNet confirmed nothing; nothing was sent")
+            del self.clips[part.clip]
+
+    def run_tests(self):
+        """YAMNet scores for a saved test clip, one window every 2 s (only when idle)."""
+        try:
+            path = self.tests.get_nowait()
+        except queue.Empty:
+            return
+        if self.model is None:
+            return
+        try:
+            data = open(path, "rb").read()[44:]
+            x = np.frombuffer(data, "<i2")
+            res = []
+            for start in range(0, len(x) - YAM_WIN + 1, MIC_RATE * 2):
+                if not self.q.empty():
+                    self.handle(self.q.get())
+                r = self.score(x[start:start + YAM_WIN])
+                res.append([start // MIC_RATE, round(r[0], 2), r[1], round(r[2], 2)])
+            jp = path[:-4] + ".json"
+            j = json.load(open(jp))
+            j["yamnet"] = res
+            json.dump(j, open(jp, "w"))
+            log(f"YAMNet test scores saved for {os.path.basename(path)}")
+        except Exception as e:
+            log("Test clip check failed: " + str(e))
 
 
 # ---------------- Wi-Fi: hotspot setup when no network ----------------
@@ -538,10 +681,12 @@ async function tick(){try{const j=await (await fetch('/status')).json();last=j;
  $('state').style.color=j.recording?'#e44':j.barking?'#fc3':'#999';
  $('info').innerHTML=[['Website',j.linked?'Linked':'NOT linked (type code '+j.code+' on app.barkmeter.com)'],
   ['Barks heard',j.barks],['Recordings',j.clips],['Uploads',j.up_ok+' ok, '+j.up_fail+' failed'+(j.queue?' ('+j.queue+' waiting)':'')],
+  ['YAMNet',j.yam_ok?(j.yam_conf+' parts uploaded, '+j.yam_drop+' deleted'+(j.yam_wait?' ('+j.yam_wait+' waiting)':'')):'<span style=color:#f66>'+j.yam_err+'</span>'],
+  ['Last check',j.yam_last?(j.yam_last[0]+' bark '+j.yam_last[1]+(j.yam_last[4]?' KEPT':' deleted')+' (top other: '+j.yam_last[2]+' '+j.yam_last[3]+')'):'none yet'],
   ['Wi-Fi',j.ssid+' ('+j.signal+'%)'],['Address',j.ip],['Version',j.version]].map(r=>'<tr><td class=dim>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('');
  btns($('scales'),SC,scale,i=>{scale=i;tick();});
  $('rec').disabled=j.test_left>0;$('rec').textContent=j.test_left>0?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
- $('tests').innerHTML=j.tests.map(t=>'<div><a style="color:#4cf" href="/tests/'+t.name+'" download>'+t.name+'</a> <span class=dim>'+t.spikes+' bark spikes</span></div>').join('');
+ $('tests').innerHTML=j.tests.map(t=>'<div><a style="color:#4cf" href="/tests/'+t.name+'" download>'+t.name+'</a> <span class=dim>'+t.spikes+' bark spikes'+(t.yam!==''?', YAMNet best bark '+t.yam:', YAMNet checking...')+'</span></div>').join('');
  btns($('sens'),SN,j.sens,async i=>{await fetch('/set?sens='+i,{method:'POST'});tick();});draw(j);}catch(e){$('state').textContent='No connection to the Pi';}}
 $('rec').onclick=async()=>{await fetch('/test',{method:'POST'});};
 $('upd').onclick=async()=>{$('updmsg').textContent='Checking...';try{$('updmsg').textContent=await (await fetch('/update',{method:'POST'})).text();}catch(e){$('updmsg').textContent='Restarting...';}};
@@ -564,7 +709,7 @@ def setup_page(wifi):
             f"<p class='dim'>2.4 GHz networks only. Device code {wifi.code}.</p></body></html>")
 
 
-def run_web(lis, cloud, wifi):
+def run_web(lis, cloud, wifi, checker):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -599,7 +744,10 @@ def run_web(lis, cloud, wifi):
                      "up_ok": cloud.up_ok, "up_fail": cloud.up_fail, "queue": cloud.q.qsize(),
                      "linked": cloud.linked, "sens": lis.sens, "ssid": wifi.ssid, "signal": wifi.signal,
                      "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
-                     "test_left": 0 if lis.test is None else 30 - len(lis.test) // (SAMPLE_RATE * 2)}
+                     "yam_ok": checker.model is not None, "yam_err": checker.error,
+                     "yam_conf": checker.confirmed, "yam_drop": checker.dropped,
+                     "yam_last": checker.last, "yam_wait": checker.q.qsize(), "yam_thr": checker.threshold,
+                     "test_left": 0 if lis.test is None else 30 - len(lis.test) // (MIC_RATE * 2)}
                 return self.send(200, json.dumps(j), "application/json")
             if path.startswith("/tests/"):
                 name = os.path.basename(path)
@@ -656,7 +804,14 @@ def list_tests():
                     n = len(json.load(open(os.path.join(TEST_DIR, f[:-4] + ".json")))["spikes"])
                 except Exception:
                     n = "?"
-                out.append({"name": f, "spikes": n})
+                ym = ""
+                try:
+                    y = json.load(open(os.path.join(TEST_DIR, f[:-4] + ".json"))).get("yamnet")
+                    if y:
+                        ym = max(r[1] for r in y)
+                except Exception:
+                    pass
+                out.append({"name": f, "spikes": n, "yam": ym})
     except OSError:
         pass
     return out
@@ -680,6 +835,26 @@ def save_conf(key, value):
         pass
 
 
+def ensure_files():
+    """Download companion files that are missing (an update from an older version brings only barkpi.py)."""
+    base = UPDATE_URL.rsplit("/", 1)[0]
+    for name in EXTRA_FILES:
+        fp = os.path.join(APP_DIR, name)
+        if os.path.exists(fp):
+            continue
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(base + "/" + name, timeout=120) as r:
+                    blob = r.read(20000000)
+                open(fp + ".new", "wb").write(blob)
+                os.replace(fp + ".new", fp)
+                log("Downloaded " + name)
+                break
+            except Exception as e:
+                log(f"Could not download {name}: {e}")
+                time.sleep(15)
+
+
 def try_update(lis):
     """Replace this file with a newer one from GitHub, then exit so systemd restarts it."""
     if lis.recording or lis.bark_active:
@@ -697,6 +872,13 @@ def try_update(lis):
         if ver <= VERSION:
             return f"Up to date (version {VERSION})"
         compile(text, "barkpi.py", "exec")          # refuse a broken file
+        base = UPDATE_URL.rsplit("/", 1)[0]
+        for name in EXTRA_FILES:                    # companion files first, so the new version finds them
+            with urllib.request.urlopen(urllib.request.Request(base + "/" + name, headers={"Cache-Control": "no-cache"}), timeout=120) as r:
+                blob = r.read(20000000)
+            tmpf = os.path.join(APP_DIR, name + ".new")
+            open(tmpf, "wb").write(blob)
+            os.replace(tmpf, os.path.join(APP_DIR, name))
         me = os.path.realpath(__file__)
         tmp = me + ".new"
         with open(tmp, "w") as f:
@@ -732,6 +914,10 @@ def main():
     threading.Thread(target=hello_loop, daemon=True).start()
 
     lis = Listener(cloud, led, sens)
+    ensure_files()
+    checker = Checker(cloud, float(conf.get("yam", "0.35") or 0.35))
+    checker.start()
+    lis.checker = checker
 
     def update_loop():
         time.sleep(120)
@@ -740,11 +926,11 @@ def main():
             time.sleep(UPDATE_EVERY)
     threading.Thread(target=update_loop, daemon=True).start()
     wifi = Wifi(code)
-    threading.Thread(target=run_web, args=(lis, cloud, wifi), daemon=True).start()
+    threading.Thread(target=run_web, args=(lis, cloud, wifi, checker), daemon=True).start()
 
     cmd = ["arecord", "-q", "-D", conf.get("mic", "plughw:0,0"), "-f", "S16_LE",
-           "-r", str(SAMPLE_RATE), "-c", "1", "-t", "raw"]
-    block_bytes = BLOCK_SAMPLES * 2
+           "-r", str(MIC_RATE), "-c", "1", "-t", "raw"]
+    block_bytes = MIC_RATE // 10 * 2
     while True:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
         log("Listening")
@@ -757,7 +943,7 @@ def main():
                     break
                 count += 1
                 # time from the sample count, so a slow moment can't stretch the rules
-                lis.process(raw, int(t0 * 1000) + count * 100)
+                lis.process(np.frombuffer(raw, "<i2"), int(t0 * 1000) + count * 100)
         finally:
             p.kill()
         log("Microphone stopped; restarting in 5 s")
