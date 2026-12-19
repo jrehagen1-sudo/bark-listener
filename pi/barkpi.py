@@ -64,7 +64,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 13
+VERSION = 14
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -767,6 +767,7 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <div class='big' id='lvl'>--</div><div class='dim' id='state'></div>
 <div class='row' id='scales'></div><canvas id='g' width='480' height='160'></canvas>
 <table id='info'></table>
+<details id='cfg' style='margin-top:18px;border-top:1px solid #333;padding-top:6px'><summary style='font-size:17px;font-weight:bold;cursor:pointer;padding:8px 0'>Settings</summary>
 <h3>Learn this dog</h3><button id='learn' style='background:#a3a'>Learn this dog (30 s)</button>
 <div class='dim' id='learnmsg'>Press while the dog is barking. Only bark fingerprints stay on this device; no audio is kept or uploaded.</div>
 <button id='forget' style='background:#333;display:none'>Forget the learned dog</button>
@@ -776,6 +777,7 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <h3>Sensitivity</h3><div class='row' id='sens'></div>
 <button id='upd'>Check for update</button><div class='dim' id='updmsg'></div>
 <button id='wifi' style='background:#a62'>Change Wi-Fi</button>
+</details>
 <script>
 const $=id=>document.getElementById(id);let scale=0,last=null;
 const SC=['1 MIN','10 MIN','1 HR'],SN=['HIGH','MED','LOW'];
