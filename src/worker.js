@@ -70,7 +70,6 @@ function ensureSchema(env) {
   if (!schemaReady) {
     schemaReady = env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)))
       .then(() => env.DB.prepare('ALTER TABLE episodes ADD COLUMN evidence TEXT').run().catch(() => {}))  // already added
-      .then(() => env.DB.prepare('ALTER TABLE episodes ADD COLUMN bark_kinds TEXT').run().catch(() => {}))  // already added
       .catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
@@ -414,14 +413,6 @@ async function handleStickDevice(req, env, url, ctx) {
     }
   }
   const epId = map.ep;
-  const kind = url.searchParams.get('kind');
-  if (kind === 'dog' || kind === 'animal') {
-    const cur = await env.DB.prepare('SELECT bark_kinds FROM episodes WHERE id = ?').bind(epId).first();
-    const k = parseKinds(cur && cur.bark_kinds);
-    k[kind]++;
-    await env.DB.prepare('UPDATE episodes SET bark_kinds = ?, updated = ?, dirty = 1 WHERE id = ?')
-      .bind(JSON.stringify(k), Date.now(), epId).run();
-  }
   const name = `part-${clip}-${String(part).padStart(2, '0')}.wav`;
   const key = `clips/${safeUser(owner.email)}/${epId}/${name}`;
   await env.CLIPS.put(key, bytes, { httpMetadata: { contentType: 'audio/wav' } });
@@ -1097,16 +1088,8 @@ const epToObj = (r) => ({
   id: r.id, user: r.user, start: r.start, end: r.end, durationMin: r.duration_min, barkSeconds: r.bark_seconds,
   density: r.density, peakConf: r.peak_conf, avgConf: r.avg_conf, peakDb: r.peak_db, sustained: !!r.sustained,
   clipsUrl: r.clips_url || '', clipCount: r.clip_count || 0, device: r.device || '', sessionId: r.session_id || '',
-  notes: r.notes || '', barkSession: r.bark_session || '', updated: r.updated, evidence: r.evidence || '',
-  barkKinds: parseKinds(r.bark_kinds)
+  notes: r.notes || '', barkSession: r.bark_session || '', updated: r.updated, evidence: r.evidence || ''
 });
-// Bark types per episode from listeners that classify their audio (BarkPi): 10 s parts per kind.
-//   dog    = YAMNet heard a dog bark            -> shown as "Bark (Dog)"
-//   animal = a high-pitched animal sound in the same barking run -> "Bark (High-Pitched Animal)"
-function parseKinds(v) {
-  try { const o = JSON.parse(v || '{}'); return { dog: Number(o.dog) || 0, animal: Number(o.animal) || 0 }; }
-  catch (e) { return { dog: 0, animal: 0 }; }
-}
 const sesToObj = (r) => ({
   id: r.id, user: r.user, device: r.device || '', started: r.started || '', lastBeat: r.last_beat || '',
   stopped: r.stopped || '', status: r.status || '', updated: r.updated
