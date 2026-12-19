@@ -64,7 +64,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 12
+VERSION = 13
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -270,7 +270,7 @@ class Listener:
         self.part = 0
         # history: (max dB, flags) per point; flags 1 = loud, 2 = recording
         self.hist = [[] for _ in HIST_BLOCKS]
-        self.acc = [[-100.0, 0, 0] for _ in HIST_BLOCKS]
+        self.acc = [[-100.0, 0, 0, ""] for _ in HIST_BLOCKS]
         self.test = None                    # bytearray while a test clip is being recorded
         self.test_spikes = []
         self.part16 = []                               # this part's 16 kHz blocks (for YAMNet)
@@ -402,13 +402,15 @@ class Listener:
             a = self.acc[k]
             a[0] = max(a[0], db)
             a[1] |= (1 if loud else 0) | (2 if self.recording else 0)
+            if self.recording:
+                a[3] = f"{self.clip_id}:{self.part}"   # which 10 s part, so YAMNet's verdict can label it later
             a[2] += 1
             if a[2] >= n:
                 h = self.hist[k]
-                h.append((round(max(-100.0, min(0.0, a[0]))), a[1]))
+                h.append((round(max(-100.0, min(0.0, a[0]))), a[1], a[3]))
                 if len(h) > HIST_POINTS:
                     del h[0]
-                self.acc[k] = [-100.0, 0, 0]
+                self.acc[k] = [-100.0, 0, 0, ""]
 
         if self.recording or self.bark_active:
             self.led.mode = "fast"
@@ -460,6 +462,7 @@ class Checker(threading.Thread):
         self.sound, self.sound_at = "", 0.0 # last confirmed kind of barking, for the live status
         self.profile = None
         self.learn_msg = ""
+        self.results = collections.OrderedDict()    # "clip:part" -> dog / animal / deleted (for the graph)
         self.matched = 0
         try:
             from yamnet_np import YamNet
@@ -490,6 +493,7 @@ class Checker(threading.Thread):
     def forget(self):
         self.profile = None
         self.learn_msg = ""
+        self.results = collections.OrderedDict()    # "clip:part" -> dog / animal / deleted (for the graph)
         try:
             os.remove(PROFILE_FILE)
         except OSError:
@@ -509,7 +513,13 @@ class Checker(threading.Thread):
                 continue
             self.handle(part)
 
+    def mark(self, part, verdict):
+        self.results[f"{part.clip}:{part.n}"] = verdict
+        while len(self.results) > 800:
+            self.results.popitem(last=False)
+
     def upload(self, c, part, kind):
+        self.mark(part, kind)
         c["loud"][part.n] = part.loud
         c["bark"] += part.loud
         c["sent"] += 1
@@ -570,6 +580,7 @@ class Checker(threading.Thread):
                 verdict = "held (animal sound; waiting for a confirmed dog bark)"
         else:
             self.dropped += 1
+            self.mark(part, "deleted")
             if best[1] in VOICE_LABELS:
                 self.voices += 1
             verdict = "deleted"
@@ -578,6 +589,8 @@ class Checker(threading.Thread):
         if part.last:
             if c["held"]:
                 self.dropped += len(c["held"])
+                for h in c["held"]:
+                    self.mark(h, "deleted")
                 log(f"Recording {part.clip}: {len(c['held'])} animal-sound parts deleted (no dog bark confirmed)")
             if c["sent"]:
                 q = (f"clip={part.clip}&end=1&parts={part.n + 1}&bark={c['bark'] // 10}"
@@ -768,9 +781,18 @@ const $=id=>document.getElementById(id);let scale=0,last=null;
 const SC=['1 MIN','10 MIN','1 HR'],SN=['HIGH','MED','LOW'];
 function btns(el,names,cur,fn){el.innerHTML='';names.forEach((n,i)=>{const b=document.createElement('button');b.textContent=n;if(i==cur)b.className='on';b.onclick=()=>fn(i);el.appendChild(b);});}
 function draw(j){const c=$('g'),x=c.getContext('2d'),W=c.width,H=c.height,h=j.hist[scale];x.fillStyle='#000';x.fillRect(0,0,W,H);
- const y=v=>H-(v+80)/80*H, bw=W/120;
- h.forEach((p,i)=>{x.fillStyle=p[1]&2?'#e44':p[1]&1?'#fc3':'#3a3';const top=y(Math.max(-80,p[0]));x.fillRect(i*bw,top,bw-1,H-top);});
- x.strokeStyle='#4cf';x.setLineDash([4,4]);x.beginPath();x.moveTo(0,y(j.trig));x.lineTo(W,y(j.trig));x.stroke();x.setLineDash([]);}
+ const y=v=>H-(v+80)/80*H, bw=W/120, V=j.verdicts||{};
+ const ST={quiet:['#5e5e5e','Listening','#b3b3b3',''],loud:['#ef9f27','','',''],possible:['#d85a30','Possible barking','#f0997b','#d85a30'],
+  dog:['#e24b4a','Bark (Dog)','#f7c1c1','#e24b4a'],animal:['#e24b4a','Bark (High-Pitched Animal)','#f7c1c1','#e24b4a'],deleted:['#378add','Not a bark','#b5d4f4','#378add']};
+ const st=p=>(p[2]&&V[p[2]])||(p[1]&2?'possible':p[1]&1?'loud':'quiet');
+ const S=h.map(st);
+ h.forEach((p,i)=>{x.fillStyle=ST[S[i]][0];const top=y(Math.max(-80,p[0]));x.fillRect(i*bw,top,bw-1,H-top);});
+ x.strokeStyle='#4cf';x.setLineDash([4,4]);x.beginPath();x.moveTo(0,y(j.trig));x.lineTo(W,y(j.trig));x.stroke();x.setLineDash([]);
+ const L=S.map(s=>s==='loud'?'quiet':s);let i=0;x.font='12px sans-serif';x.textAlign='center';x.textBaseline='middle';
+ while(i<L.length){let k=i;while(k+1<L.length&&L[k+1]===L[i])k++;const t=ST[L[i]],w=(k-i+1)*bw;
+  if(t[1]&&x.measureText(t[1]).width+10<=w-2){const bx=i*bw+1,by=H-26,bh=20;x.fillStyle='rgba(0,0,0,0.6)';x.fillRect(bx,by,w-3,bh);
+   if(t[3]){x.strokeStyle=t[3];x.lineWidth=1;x.strokeRect(bx+0.5,by+0.5,w-4,bh-1);}x.fillStyle=t[2];x.fillText(t[1],bx+(w-3)/2,by+bh/2);}
+  i=k+1;}}
 async function tick(){try{const j=await (await fetch('/status')).json();last=j;
  $('code').textContent=j.code;$('lvl').textContent=j.level.toFixed(0)+' dB';
  $('state').textContent=j.sound||'Listening';
@@ -845,6 +867,7 @@ def run_web(lis, cloud, wifi, checker):
                      "up_ok": cloud.up_ok, "up_fail": cloud.up_fail, "queue": cloud.q.qsize(),
                      "linked": cloud.linked, "sens": lis.sens, "ssid": wifi.ssid, "signal": wifi.signal,
                      "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
+                     "verdicts": {t: v for t, v in checker.results.items()},
                      "yam_ok": checker.model is not None, "yam_err": checker.error,
                      "yam_conf": checker.confirmed, "yam_drop": checker.dropped,
                      "learning": lis.test is not None and getattr(lis, "test_learn", False),
