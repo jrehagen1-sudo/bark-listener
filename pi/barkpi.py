@@ -64,7 +64,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 14
+VERSION = 15
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -758,14 +758,14 @@ STYLE = ("body{font-family:Arial,sans-serif;background:#111;color:#eee;padding:1
          "select,input,button{width:100%;font-size:17px;padding:10px;margin:6px 0 14px;box-sizing:border-box;"
          "border-radius:8px;border:1px solid #444;background:#222;color:#eee}button{background:#2a2;border:0;font-weight:bold}"
          ".row{display:flex;gap:8px}.row button{background:#333}.row button.on{background:#2a2}"
-         "canvas{width:100%;height:160px;background:#000;border-radius:8px}.big{font-size:38px;font-weight:bold}"
+         "canvas{width:100%;height:110px;background:#000;border-radius:8px}.big{font-size:38px;font-weight:bold}"
          "td{padding:3px 10px 3px 0}.dim{color:#999;font-size:14px}")
 
 STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
 <title>BarkPi</title><style>%STYLE%</style></head><body>
 <h2>BarkPi <span id='code' style='color:#4cf'></span></h2>
 <div class='big' id='lvl'>--</div><div class='dim' id='state'></div>
-<div class='row' id='scales'></div><canvas id='g' width='480' height='160'></canvas>
+<div class='row' id='scales'></div><canvas id='g' width='480' height='110'></canvas>
 <table id='info'></table>
 <details id='cfg' style='margin-top:18px;border-top:1px solid #333;padding-top:6px'><summary style='font-size:17px;font-weight:bold;cursor:pointer;padding:8px 0'>Settings</summary>
 <h3>Learn this dog</h3><button id='learn' style='background:#a3a'>Learn this dog (30 s)</button>
@@ -783,12 +783,14 @@ const $=id=>document.getElementById(id);let scale=0,last=null;
 const SC=['1 MIN','10 MIN','1 HR'],SN=['HIGH','MED','LOW'];
 function btns(el,names,cur,fn){el.innerHTML='';names.forEach((n,i)=>{const b=document.createElement('button');b.textContent=n;if(i==cur)b.className='on';b.onclick=()=>fn(i);el.appendChild(b);});}
 function draw(j){const c=$('g'),x=c.getContext('2d'),W=c.width,H=c.height,h=j.hist[scale];x.fillStyle='#000';x.fillRect(0,0,W,H);
- const y=v=>H-(v+80)/80*H, bw=W/120, V=j.verdicts||{};
+ const vals=h.map(p=>p[0]).sort((a,b)=>a-b),q=vals.length?vals[Math.floor(vals.length*0.1)]:-70;
+ let lo=q-10,hi=Math.max(j.trig,vals.length?vals[vals.length-1]:-40)+3;if(hi-lo<25)hi=lo+25;
+ const y=v=>H-(Math.max(lo,Math.min(hi,v))-lo)/(hi-lo)*(H-4), bw=W/120, V=j.verdicts||{};
  const ST={quiet:['#5e5e5e','Listening','#b3b3b3',''],loud:['#ef9f27','','',''],possible:['#d85a30','Possible barking','#f0997b','#d85a30'],
   dog:['#e24b4a','Bark (Dog)','#f7c1c1','#e24b4a'],animal:['#e24b4a','Bark (High-Pitched Animal)','#f7c1c1','#e24b4a'],deleted:['#378add','Not a bark','#b5d4f4','#378add']};
  const st=p=>(p[2]&&V[p[2]])||(p[1]&2?'possible':p[1]&1?'loud':'quiet');
  const S=h.map(st);
- h.forEach((p,i)=>{x.fillStyle=ST[S[i]][0];const top=y(Math.max(-80,p[0]));x.fillRect(i*bw,top,bw-1,H-top);});
+ h.forEach((p,i)=>{x.fillStyle=ST[S[i]][0];const top=y(p[0]);x.fillRect(i*bw,top,bw-1,H-top);});
  x.strokeStyle='#4cf';x.setLineDash([4,4]);x.beginPath();x.moveTo(0,y(j.trig));x.lineTo(W,y(j.trig));x.stroke();x.setLineDash([]);
  const L=S.map(s=>s==='loud'?'quiet':s);let i=0;x.font='12px sans-serif';x.textAlign='center';x.textBaseline='middle';
  while(i<L.length){let k=i;while(k+1<L.length&&L[k+1]===L[i])k++;const t=ST[L[i]],w=(k-i+1)*bw;
