@@ -64,7 +64,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 11
+VERSION = 12
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -776,7 +776,7 @@ async function tick(){try{const j=await (await fetch('/status')).json();last=j;
  $('state').textContent=j.sound||'Listening';
  $('state').style.color=j.sound?'#e44':'#999';
  $('info').innerHTML=[['Website',j.linked?'Linked':'NOT linked (type code '+j.code+' on app.barkmeter.com)'],
-  ['Barks heard',j.barks],['Recordings',j.clips],['Uploads',j.up_ok+' ok, '+j.up_fail+' failed'+(j.queue?' ('+j.queue+' waiting)':'')],
+  ['Sound spikes',j.barks],['Confirmed barking',(j.yam_dog+j.yam_animal)*10+' s'],['Recordings',j.clips],['Uploads',j.up_ok+' ok, '+j.up_fail+' failed'+(j.queue?' ('+j.queue+' waiting)':'')],
   ...(j.yam_ok?[]:[['YAMNet','<span style=color:#f66>'+j.yam_err+'</span>']]),
   ['Wi-Fi',j.ssid+' ('+j.signal+'%)'],['Address',j.ip],['Version',j.version]].map(r=>'<tr><td class=dim>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('');
  btns($('scales'),SC,scale,i=>{scale=i;tick();});
