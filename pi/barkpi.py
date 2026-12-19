@@ -38,6 +38,12 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
     to 10.42.0.1). Pick your Wi-Fi, type the password, Save. The hotspot stays up
     10 minutes, then the Pi tries its saved networks again, and repeats.
 
+  Learn this dog
+    "Learn this dog" on the local page records 30 s while the dog barks, keeps only
+    YAMNet fingerprints of its barks on the device (the audio is deleted, nothing is
+    uploaded). Each window is first compared to them: a close match counts as
+    Bark (Dog). No match -> the normal YAMNet rules below.
+
   Local page
     On the same Wi-Fi, open http://<hostname>.local (or the Pi's IP): live level,
     history graph, counters, sensitivity, "Check for update", "Change Wi-Fi".
@@ -58,7 +64,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 10
+VERSION = 11
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -78,6 +84,7 @@ HIST_BLOCKS = [5, 50, 300]          # 100 ms blocks per graph point: 1 MIN, 10 M
 AP_IP = "10.42.0.1"                 # NetworkManager's address for a shared (hotspot) connection
 AP_CON = "BarkPiSetup"
 TEST_DIR = "/var/lib/barkpi/tests"
+PROFILE_FILE = "/var/lib/barkpi/dog_profile.npz"   # "Learn this dog" fingerprints (never uploaded)
 MIC_RATE = 16000                    # the mic is read at 16 kHz for YAMNet; uploads stay 8 kHz
 YAM_WIN = 15600                     # YAMNet window: 0.975 s at 16 kHz
 YAM_MAX_CHECKS = 6                  # YAMNet windows per 10 s part at most (about 1.2 s each with OpenBLAS)
@@ -271,9 +278,10 @@ class Listener:
         self.checker = None
         self.set_sens(sens)
 
-    def start_test(self):
+    def start_test(self, learn=False):
         if self.test is None:
             self.test, self.test_spikes, self.test_t0 = bytearray(), [], None
+            self.test_learn = learn
 
     def set_sens(self, sens):
         self.sens = max(0, min(2, sens))
@@ -371,7 +379,10 @@ class Listener:
             self.test += x16.astype("<i2").tobytes()
             if spike_blocks:
                 self.test_spikes.append(round((now - self.test_t0) / 1000, 1))
-            if len(self.test) >= 300 * BLOCK_SAMPLES * 4:          # 30 s at 16 kHz
+            if len(self.test) >= 300 * BLOCK_SAMPLES * 4 and getattr(self, "test_learn", False):
+                self.checker.learn(np.frombuffer(bytes(self.test), "<i2").copy())
+                self.test = None
+            elif len(self.test) >= 300 * BLOCK_SAMPLES * 4:          # 30 s at 16 kHz
                 name = time.strftime("test-%Y%m%d-%H%M%S.wav")
                 try:
                     os.makedirs(TEST_DIR, exist_ok=True)
@@ -447,11 +458,18 @@ class Checker(threading.Thread):
         self.dog = self.animal = 0
         self.voices = 0                     # parts where people were the main sound (deleted here)
         self.sound, self.sound_at = "", 0.0 # last confirmed kind of barking, for the live status
+        self.profile = None
+        self.learn_msg = ""
+        self.matched = 0
         try:
             from yamnet_np import YamNet
             t = time.time()
             self.model = YamNet(os.path.join(APP_DIR, "yamnet_pi.npz"))
             log(f"YAMNet loaded in {time.time() - t:.1f} s")
+            if os.path.exists(PROFILE_FILE):
+                from yamnet_np import DogProfile
+                self.profile = DogProfile.load(PROFILE_FILE)
+                self.learn_msg = f"Learned dog: {len(self.profile.embs)} barks"
         except Exception as e:
             self.error = "YAMNet not available: " + str(e)[:120]
             log(self.error + " - nothing will be uploaded until it is")
@@ -464,6 +482,19 @@ class Checker(threading.Thread):
 
     def check_test(self, path):
         self.tests.put(path)
+
+    def learn(self, x16):
+        self.learn_msg = "Analyzing the sample (about 1 minute)..."
+        self.tests.put(("learn", x16))
+
+    def forget(self):
+        self.profile = None
+        self.learn_msg = ""
+        try:
+            os.remove(PROFILE_FILE)
+        except OSError:
+            pass
+        log("Learned dog forgotten")
 
     def score(self, window):
         x = window.astype(np.float32) / 32768.0
@@ -504,6 +535,13 @@ class Checker(threading.Thread):
                 if r[0] > best[0] or not best[1]:
                     best = r
                 best_animal = max(best_animal, r[3])
+                # 1) the learned dog first, 2) then the normal YAMNet rules
+                if self.profile is not None and not (r[1] in VOICE_LABELS and r[2] >= 0.3) \
+                        and self.profile.match(r[4]) >= self.profile.threshold:
+                    kind = "dog"
+                    self.matched += 1
+                    log(f"  window matches the learned dog ({self.profile.match(r[4]):.2f})")
+                    break
                 if r[0] >= self.threshold:
                     kind = "dog"
                     break
@@ -556,6 +594,19 @@ class Checker(threading.Thread):
         except queue.Empty:
             return
         if self.model is None:
+            return
+        if isinstance(path, tuple):                 # ("learn", 16 kHz audio)
+            from yamnet_np import DogProfile
+            try:
+                prof, msg = DogProfile.learn(self.model, path[1].astype(np.float32) / 32768.0)
+                if prof is not None:
+                    prof.save(PROFILE_FILE)
+                    self.profile = prof
+                self.learn_msg = msg if prof is None else f"Learned dog: {msg[8:]}"
+                log("Learn this dog: " + msg)
+            except Exception as e:
+                self.learn_msg = "Learning failed: " + str(e)[:80]
+                log(self.learn_msg)
             return
         try:
             data = open(path, "rb").read()[44:]
@@ -703,6 +754,9 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <div class='big' id='lvl'>--</div><div class='dim' id='state'></div>
 <div class='row' id='scales'></div><canvas id='g' width='480' height='160'></canvas>
 <table id='info'></table>
+<h3>Learn this dog</h3><button id='learn' style='background:#a3a'>Learn this dog (30 s)</button>
+<div class='dim' id='learnmsg'>Press while the dog is barking. Only bark fingerprints stay on this device; no audio is kept or uploaded.</div>
+<button id='forget' style='background:#333;display:none'>Forget the learned dog</button>
 <h3>Test clip</h3><button id='rec' style='background:#36c'>Record 30 s test clip</button>
 <div class='dim' id='recmsg'>Records what the mic hears for 30 s while listening goes on. Download it and send it to Claude for tuning.</div>
 <div id='tests'></div>
@@ -726,10 +780,16 @@ async function tick(){try{const j=await (await fetch('/status')).json();last=j;
   ...(j.yam_ok?[]:[['YAMNet','<span style=color:#f66>'+j.yam_err+'</span>']]),
   ['Wi-Fi',j.ssid+' ('+j.signal+'%)'],['Address',j.ip],['Version',j.version]].map(r=>'<tr><td class=dim>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('');
  btns($('scales'),SC,scale,i=>{scale=i;tick();});
- $('rec').disabled=j.test_left>0;$('rec').textContent=j.test_left>0?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
+ $('learn').disabled=j.test_left>0;
+ if(j.learning){$('learn').textContent='Listening to the dog... '+j.test_left+' s';}else{$('learn').textContent=j.learned?'Learn again (30 s)':'Learn this dog (30 s)';}
+ if(j.learn_msg)$('learnmsg').textContent=j.learn_msg;
+ $('forget').style.display=j.learned?'block':'none';
+ $('rec').disabled=j.test_left>0;$('rec').textContent=(j.test_left>0&&!j.learning)?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
  $('tests').innerHTML=j.tests.map(t=>'<div><a style="color:#4cf" href="/tests/'+t.name+'" download>'+t.name+'</a> <span class=dim>'+t.spikes+' bark spikes'+(t.yam!==''?', YAMNet best bark '+t.yam:', YAMNet checking...')+'</span></div>').join('');
  btns($('sens'),SN,j.sens,async i=>{await fetch('/set?sens='+i,{method:'POST'});tick();});draw(j);}catch(e){$('state').textContent='No connection to the Pi';}}
 $('rec').onclick=async()=>{await fetch('/test',{method:'POST'});};
+$('learn').onclick=async()=>{await fetch('/learn',{method:'POST'});};
+$('forget').onclick=async()=>{if(confirm('Forget the learned dog?'))await fetch('/forget',{method:'POST'});};
 $('upd').onclick=async()=>{$('updmsg').textContent='Checking...';try{$('updmsg').textContent=await (await fetch('/update',{method:'POST'})).text();}catch(e){$('updmsg').textContent='Restarting...';}};
 $('wifi').onclick=async()=>{if(!confirm('Start Wi-Fi setup? The Pi leaves this network and opens the hotspot %AP%.'))return;
  await fetch('/wifisetup',{method:'POST'});document.body.innerHTML='<h2>Wi-Fi setup started</h2><p>On your phone, join <b>%AP%</b>. A setup page opens (or go to %APIP%).</p>';};
@@ -787,6 +847,8 @@ def run_web(lis, cloud, wifi, checker):
                      "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
                      "yam_ok": checker.model is not None, "yam_err": checker.error,
                      "yam_conf": checker.confirmed, "yam_drop": checker.dropped,
+                     "learning": lis.test is not None and getattr(lis, "test_learn", False),
+                     "learned": checker.profile is not None, "learn_msg": checker.learn_msg,
                      "sound": checker.sound if time.time() - checker.sound_at < 120 else "",
                      "yam_dog": checker.dog, "yam_animal": checker.animal, "yam_voices": checker.voices,
                      "yam_last": checker.last, "yam_wait": checker.q.qsize(), "yam_thr": checker.threshold,
@@ -820,6 +882,13 @@ def run_web(lis, cloud, wifi, checker):
                 return self.send(200, "ok", "text/plain")
             if path.path == "/test":
                 lis.start_test()
+                return self.send(200, "ok", "text/plain")
+            if path.path == "/learn":
+                lis.start_test(learn=True)
+                checker.learn_msg = "Listening to the dog for 30 s..."
+                return self.send(200, "ok", "text/plain")
+            if path.path == "/forget":
+                checker.forget()
                 return self.send(200, "ok", "text/plain")
             if path.path == "/update":
                 return self.send(200, try_update(lis), "text/plain")

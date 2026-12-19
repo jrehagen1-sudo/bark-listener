@@ -65,6 +65,10 @@ class YamNet:
                 yield dy, dx, p[dy:dy + stride * (oh - 1) + 1:stride, dx:dx + stride * (ow - 1) + 1:stride]
 
     def scores(self, wav):
+        return self.analyze(wav)[0]
+
+    def analyze(self, wav):
+        """(521 class scores, 1024-number embedding = the sound's "fingerprint") for one window."""
         x = self.features(wav)[:, :, None]                    # (96, 64, 1)
         for kind, stride, w, b in self.layers:
             if kind == 1 and w.ndim == 2:                     # 1x1 conv
@@ -78,14 +82,15 @@ class YamNet:
                 x = acc
             x += b
             np.clip(x, 0.0, 6.0, out=x)                       # ReLU6
-        v = x.mean(axis=(0, 1)) @ self.fc_w + self.fc_b
-        return 1.0 / (1.0 + np.exp(-v))
+        emb = x.mean(axis=(0, 1))
+        v = np.clip(emb @ self.fc_w + self.fc_b, -30.0, 30.0)
+        return 1.0 / (1.0 + np.exp(-v)), emb
 
     def bark_score(self, wav):
-        """(bark score 0..1, name of the strongest other sound, its score, animal score) for one 0.975 s window.
-        animal score = strongest high-pitched-animal label, only when that is the loudest sound class
-        that isn't a bark (otherwise 0)."""
-        s = self.scores(wav)
+        """(bark score 0..1, name of the strongest other sound, its score, animal score, embedding,
+        raw bark score) for one 0.975 s window. animal score = strongest high-pitched-animal label,
+        only when that is the loudest sound class that isn't a bark (otherwise 0)."""
+        s, emb = self.analyze(wav)
         bark = float((s[self.bark_idx] * self.bark_w).max())
         o = np.where(self.other_mask, s, 0.0)
         k = int(o.argmax())
@@ -93,4 +98,48 @@ class YamNet:
         a = int(self.animal_idx[s[self.animal_idx].argmax()])
         top_non_bark = int(np.where(np.isin(np.arange(len(s)), self.bark_idx), 0.0, s).argmax())
         animal = float(s[a]) if top_non_bark == a else 0.0
-        return (0.0 if other > bark else bark), self.labels[k], other, animal
+        return (0.0 if other > bark else bark), self.labels[k], other, animal, emb, bark
+
+
+class DogProfile:
+    """Fingerprints (YAMNet embeddings) of one dog's barks, learned from a short sample on the device.
+    match() = how close a new window is to those barks (0..1). The threshold is set from the same
+    sample: well above how close the sample's non-bark background came."""
+
+    def __init__(self, embs, threshold):
+        e = np.asarray(embs, np.float32)
+        self.embs = e / (np.linalg.norm(e, axis=1, keepdims=True) + 1e-9)
+        self.threshold = float(threshold)
+
+    def match(self, emb):
+        v = emb / (np.linalg.norm(emb) + 1e-9)
+        sims = np.sort(self.embs @ v)
+        return float(sims[-3:].mean())
+
+    def save(self, path):
+        np.savez(path, embs=self.embs, threshold=np.float32(self.threshold))
+
+    @classmethod
+    def load(cls, path):
+        z = np.load(path)
+        return cls(z["embs"], float(z["threshold"]))
+
+    @classmethod
+    def learn(cls, model, x16, rate=16000):
+        """x16: about 30 s of 16 kHz audio, -1..1, with the dog barking. Returns (profile or None, message)."""
+        bark, background = [], []
+        for start in range(0, len(x16) - 15600 + 1, rate // 2):
+            r = model.bark_score(x16[start:start + 15600])
+            if r[5] >= 0.15 or r[3] >= 0.3:
+                bark.append((max(r[5], r[3]), r[4]))
+            elif r[5] < 0.05 and r[3] < 0.1:
+                background.append(r[4])
+        if len(bark) < 4:
+            return None, f"Only {len(bark)} barks heard in the sample. Try again while the dog is barking."
+        bark.sort(key=lambda b: -b[0])
+        prof = cls([e for _, e in bark[:20]], 0.88)
+        if background:
+            bg = sorted(prof.match(e) for e in background)
+            p90 = bg[int(len(bg) * 0.9) - 1 if len(bg) >= 10 else -1]
+            prof.threshold = max(0.88, min(0.95, p90 + 0.08))
+        return prof, f"Learned {min(len(bark), 20)} barks"
