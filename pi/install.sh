@@ -3,7 +3,7 @@
 set -e
 BASE=https://raw.githubusercontent.com/jrehagen1-sudo/bark-listener/main/pi
 echo "Installing numpy if needed (can take a few minutes on a Pi Zero)..."
-apt-get install -y -q python3-numpy > /dev/null
+apt-get install -y -q python3-numpy libopenblas0-pthread > /dev/null
 mkdir -p /opt/barkpi
 for f in barkpi.py yamnet_np.py yamnet_pi.npz; do curl -fsSL "$BASE/$f" -o "/opt/barkpi/$f"; done
 curl -fsSL "$BASE/barkpi.service" -o /etc/systemd/system/barkpi.service

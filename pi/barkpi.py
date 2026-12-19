@@ -55,7 +55,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 6
+VERSION = 7
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -77,7 +77,7 @@ AP_CON = "BarkPiSetup"
 TEST_DIR = "/var/lib/barkpi/tests"
 MIC_RATE = 16000                    # the mic is read at 16 kHz for YAMNet; uploads stay 8 kHz
 YAM_WIN = 15600                     # YAMNet window: 0.975 s at 16 kHz
-YAM_CANDIDATES = 3                  # loudest bark spikes per 10 s part that YAMNet may check
+YAM_MAX_CHECKS = 6                  # YAMNet windows per 10 s part at most (about 1.2 s each with OpenBLAS)
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 EXTRA_FILES = ["yamnet_np.py", "yamnet_pi.npz", "barkpi.service", "install.sh"]
 UPDATE_URL = "https://raw.githubusercontent.com/jrehagen1-sudo/bark-listener/main/pi/barkpi.py"
@@ -263,10 +263,8 @@ class Listener:
         self.acc = [[-100.0, 0, 0] for _ in HIST_BLOCKS]
         self.test = None                    # bytearray while a test clip is being recorded
         self.test_spikes = []
-        self.run_peak = -100.0
-        self.ring = collections.deque(maxlen=12)       # last 1.2 s of 16 kHz blocks (numpy)
-        self.pending_windows = []                      # [blocks still to wait, spike dB]
-        self.part_cands = []                           # (spike dB, 16 kHz window) for this part
+        self.part16 = []                               # this part's 16 kHz blocks (for YAMNet)
+        self.part_spikes = []                          # block index in the part where each bark spike started
         self.checker = None
         self.set_sens(sens)
 
@@ -285,13 +283,13 @@ class Listener:
         self.seg_blocks = 0
         self.part_loud = 0
         self.clip_peak = -100.0
-        self.part_cands = []
+        self.part16 = []
+        self.part_spikes = []
         log(f"Recording {self.clip_id}")
 
     def end_part(self, last):
-        cands = sorted(self.part_cands, key=lambda c: -c[0])[:YAM_CANDIDATES]
         self.checker.submit(Part(self.clip_id, self.part, bytes(self.seg), min(255, self.part_loud),
-                                 [w for _, w in cands], last, self.clip_peak))
+                                 np.concatenate(self.part16), list(self.part_spikes), last, self.clip_peak))
         if last:
             log(f"Recording {self.clip_id} ended: {self.part + 1} parts")
             self.clips += 1
@@ -299,11 +297,15 @@ class Listener:
         self.seg = bytearray()
         self.seg_blocks = 0
         self.part_loud = 0
-        self.part_cands = []
+        self.part16 = []
+        self.part_spikes = []
 
-    def add_block(self, raw, now, spike_blocks, db):
-        if spike_blocks and self.bark_active:
-            self.part_loud += spike_blocks
+    def add_block(self, raw, now, spike_blocks, db, x16):
+        if spike_blocks:
+            self.part_spikes.append(max(0, self.seg_blocks - spike_blocks))
+            if self.bark_active:
+                self.part_loud += spike_blocks
+        self.part16.append(x16)
         self.clip_peak = max(self.clip_peak, db)
         self.seg += raw
         self.seg_blocks += 1
@@ -320,7 +322,6 @@ class Listener:
         """x16: one 100 ms block of 16 kHz audio (numpy int16)."""
         x8 = ((x16[0::2].astype(np.int32) + x16[1::2]) // 2).astype("<i2")   # 8 kHz for the detector and uploads
         raw = x8.tobytes()
-        self.ring.append(x16)
         # Level of the sample-to-sample change ("first difference"). That works as a treble filter:
         # it drops hum, wind and traffic rumble (tuned Dec 2026 on a real test clip, where low rumble
         # hid barks that stood 15+ dB above the noise in this measure).
@@ -337,26 +338,10 @@ class Listener:
         spike_blocks = 0
         if loud:
             self.run_blocks += 1
-            self.run_peak = max(self.run_peak, db)
         else:
             if 1 <= self.run_blocks <= SPIKE_MAX_BLOCKS:
                 spike_blocks = self.run_blocks
-                # cut a YAMNet window around this spike 0.4 s from now (spike near the middle)
-                self.pending_windows.append([4, self.run_peak])
             self.run_blocks = 0
-            self.run_peak = -100.0
-        still = []
-        for pw in self.pending_windows:
-            pw[0] -= 1
-            if pw[0] > 0:
-                still.append(pw)
-            elif self.recording and len(self.ring) == self.ring.maxlen:
-                w = np.concatenate(list(self.ring))[-YAM_WIN:]
-                self.part_cands.append((pw[1], w))
-                if len(self.part_cands) > 12:          # keep memory small: drop the quietest
-                    self.part_cands.sort(key=lambda c: -c[0])
-                    del self.part_cands[YAM_CANDIDATES:]
-        self.pending_windows = still
         if spike_blocks:
             self.barks += 1
             self.spikes[self.spike_head] = now
@@ -375,7 +360,7 @@ class Listener:
         if not self.recording and self.bark_active and now - self.run_start >= TRIGGER_MS:
             self.start_clip(now)
         if self.recording:
-            self.add_block(raw, now, spike_blocks, db)
+            self.add_block(raw, now, spike_blocks, db, x16)
 
         if self.test is not None:
             if self.test_t0 is None:
@@ -421,9 +406,21 @@ class Listener:
 
 # ---------------- YAMNet check before upload ----------------
 class Part:
-    def __init__(self, clip, n, pcm, loud, windows, last, peak):
-        self.clip, self.n, self.pcm, self.loud, self.windows, self.last, self.peak = clip, n, pcm, loud, windows, last, peak
+    def __init__(self, clip, n, pcm, loud, x16, spikes, last, peak):
+        self.clip, self.n, self.pcm, self.loud, self.x16, self.spikes, self.last, self.peak = \
+            clip, n, pcm, loud, x16, spikes, last, peak
 
+    def windows(self):
+        """Start blocks of the YAMNet windows to try: spread evenly over the part (every 1.8 s).
+        Tuned Dec 2026 on a test clip: YAMNet's score jumps a lot between nearby windows, and
+        evenly spread checks caught the barking where checks placed on the loudest spikes missed it.
+        Windows with bark spikes in them go first. A part with no bark spike at all is not checked."""
+        if not self.spikes:
+            return []
+        last_start = (len(self.x16) - YAM_WIN) // 1600
+        grid = [min(k, last_start) for k in (0, 18, 36, 54, 72, 90)][:YAM_MAX_CHECKS]
+        n = lambda k: sum(1 for sp in self.spikes if k <= sp <= k + 9)
+        return sorted(dict.fromkeys(grid), key=lambda k: -n(k))
 
 class Checker(threading.Thread):
     """Runs YAMNet on each finished 10 s part. Only parts it calls barking are uploaded."""
@@ -473,10 +470,10 @@ class Checker(threading.Thread):
         c = self.clips.setdefault(part.clip, {"loud": [], "sent": 0, "bark": 0, "peak": -100.0})
         kept, best = False, (0.0, "", 0.0)
         if self.model is not None:
-            for i, w in enumerate(part.windows):
-                if i > 0 and not self.q.empty():
-                    break                       # busy: one check per part is enough to keep up
-                r = self.score(w)
+            for i, k in enumerate(part.windows()):
+                if (i >= 2 and self.q.qsize() > 0) or (i >= 1 and self.q.qsize() > 2):
+                    break                       # falling behind: fewer checks per part
+                r = self.score(part.x16[k * 1600:k * 1600 + YAM_WIN])
                 if r[0] > best[0] or not best[1]:
                     best = r
                 if r[0] >= self.threshold:
@@ -496,6 +493,7 @@ class Checker(threading.Thread):
         else:
             self.dropped += 1
             c["loud"].append(0)
+        part.x16 = None
         log(f"YAMNet {part.clip} part {part.n}: bark {best[0]:.2f} "
             f"(top other: {best[1]} {best[2]:.2f}) -> {'UPLOAD' if kept else 'deleted'}")
         if part.last:
@@ -809,6 +807,8 @@ def list_tests():
                     y = json.load(open(os.path.join(TEST_DIR, f[:-4] + ".json"))).get("yamnet")
                     if y:
                         ym = max(r[1] for r in y)
+                    elif time.time() - os.path.getmtime(os.path.join(TEST_DIR, f)) > 900:
+                        ym = "not checked"
                 except Exception:
                     pass
                 out.append({"name": f, "spikes": n, "yam": ym})
