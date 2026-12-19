@@ -9,6 +9,13 @@ the strongest non-dog sound in the window, otherwise the window is not a bark.
 import numpy as np
 
 BARK_LABELS = {"Bark": 1.0, "Bow-wow": 1.0, "Yip": 0.9, "Howl": 0.8}
+# High-pitched animal sounds YAMNet often gives small dogs' yaps (tested Dec 2026: small dogs scored as
+# Turkey, Cat, Fowl). They count only next to a confirmed dog bark (see BarkPi).
+ANIMAL_LABELS = {"Dog", "Animal", "Domestic animals, pets", "Canidae, dogs, wolves", "Growling", "Whimper (dog)",
+                 "Cat", "Meow", "Caterwaul", "Hiss", "Turkey", "Gobble", "Fowl", "Chicken, rooster", "Cluck",
+                 "Duck", "Quack", "Goose", "Honk", "Wild animals", "Livestock, farm animals, working animals",
+                 "Bird", "Bird vocalization, bird call, bird song", "Squawk", "Crow", "Caw", "Coyote",
+                 "Roaring cats (lions, tigers)", "Pig", "Oink", "Goat", "Bleat", "Sheep", "Squeak"}
 DOG_FAMILY = {"Bark", "Bow-wow", "Yip", "Howl", "Dog", "Growling", "Whimper (dog)", "Animal",
               "Domestic animals, pets", "Canidae, dogs, wolves"}
 
@@ -20,6 +27,7 @@ class YamNet:
         self.bark_idx = np.array([self.labels.index(n) for n in BARK_LABELS])
         self.bark_w = np.array(list(BARK_LABELS.values()), np.float32)
         self.other_mask = np.array([l not in DOG_FAMILY for l in self.labels])
+        self.animal_idx = np.array([i for i, l in enumerate(self.labels) if l in ANIMAL_LABELS])
         self.frame_idx = z["frame_idx"]
         self.hann = z["hann"].astype(np.float32)
         self.mel = z["mel"].astype(np.float32).T.copy()          # (257, 64)
@@ -74,10 +82,15 @@ class YamNet:
         return 1.0 / (1.0 + np.exp(-v))
 
     def bark_score(self, wav):
-        """(bark score 0..1, name of the strongest other sound, its score) for one 0.975 s window."""
+        """(bark score 0..1, name of the strongest other sound, its score, animal score) for one 0.975 s window.
+        animal score = strongest high-pitched-animal label, only when that is the loudest sound class
+        that isn't a bark (otherwise 0)."""
         s = self.scores(wav)
         bark = float((s[self.bark_idx] * self.bark_w).max())
         o = np.where(self.other_mask, s, 0.0)
         k = int(o.argmax())
         other = float(o[k])
-        return (0.0 if other > bark else bark), self.labels[k], other
+        a = int(self.animal_idx[s[self.animal_idx].argmax()])
+        top_non_bark = int(np.where(np.isin(np.arange(len(s)), self.bark_idx), 0.0, s).argmax())
+        animal = float(s[a]) if top_non_bark == a else 0.0
+        return (0.0 if other > bark else bark), self.labels[k], other, animal

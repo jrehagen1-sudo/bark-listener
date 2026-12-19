@@ -13,9 +13,12 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
     * while barking continues, each recording is max 5 minutes, then a new one starts
     * stops after 30 s of quiet (rounded up to the next 10 s file)
   YAMNet check (Google's sound model, the same one the Android listener uses)
-    Every 10 s part is kept in memory until YAMNet has checked its loudest bark
-    spikes. Only parts YAMNet calls barking are uploaded; the rest are deleted
-    on the Pi and never sent. A recording with no confirmed part sends nothing.
+    Every 10 s part is kept in memory until YAMNet has checked it.
+      Bark (Dog)                  YAMNet hears a dog bark -> uploaded.
+      Bark (High-Pitched Animal)  YAMNet hears an animal sound (small dogs often come out as
+                                  cat/turkey/fowl) -> uploaded only if a Bark (Dog) part was
+                                  confirmed in the same barking run (this recording, or within 60 s).
+      Anything else is deleted on the Pi and never sent.
   Audio is sent as 10-second WAV files (8 kHz, 16-bit mono).
 
   Pairing
@@ -55,7 +58,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 7
+VERSION = 8
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -434,7 +437,10 @@ class Checker(threading.Thread):
         self.error = ""
         self.confirmed = self.dropped = 0
         self.last = None                    # (time, score, other label, other score, kept)
-        self.clips = {}                     # clip id -> {"loud": [...], "sent": n, "bark": blocks}
+        self.clips = {}                     # clip id -> {"loud": [...], "sent": n, "bark": blocks, "held": [...]}
+        self.animal_thr = 0.30
+        self.last_dog = 0.0                 # time of the last confirmed Bark (Dog) part
+        self.dog = self.animal = 0
         try:
             from yamnet_np import YamNet
             t = time.time()
@@ -466,9 +472,24 @@ class Checker(threading.Thread):
                 continue
             self.handle(part)
 
+    def upload(self, c, part, kind):
+        c["loud"][part.n] = part.loud
+        c["bark"] += part.loud
+        c["sent"] += 1
+        c["peak"] = max(c["peak"], part.peak)
+        self.cloud.send("/api/stick/clip", f"clip={part.clip}&part={part.n}&kind={kind}",
+                        wav_bytes(part.pcm), "audio/wav")
+        if kind == "dog":
+            self.dog += 1
+        else:
+            self.animal += 1
+        self.confirmed += 1
+
     def handle(self, part):
-        c = self.clips.setdefault(part.clip, {"loud": [], "sent": 0, "bark": 0, "peak": -100.0})
-        kept, best = False, (0.0, "", 0.0)
+        c = self.clips.setdefault(part.clip, {"loud": [], "sent": 0, "bark": 0, "peak": -100.0, "held": [], "dog": False})
+        while len(c["loud"]) <= part.n:
+            c["loud"].append(0)
+        kind, best, best_animal = None, (0.0, "", 0.0, 0.0), 0.0
         if self.model is not None:
             for i, k in enumerate(part.windows()):
                 if (i >= 2 and self.q.qsize() > 0) or (i >= 1 and self.q.qsize() > 2):
@@ -476,27 +497,39 @@ class Checker(threading.Thread):
                 r = self.score(part.x16[k * 1600:k * 1600 + YAM_WIN])
                 if r[0] > best[0] or not best[1]:
                     best = r
+                best_animal = max(best_animal, r[3])
                 if r[0] >= self.threshold:
-                    kept = True
+                    kind = "dog"
                     break
-        self.last = (time.strftime("%H:%M:%S"), round(best[0], 2), best[1], round(best[2], 2), kept)
-        while len(c["loud"]) < part.n:
-            c["loud"].append(0)
-        if kept:
-            self.confirmed += 1
-            c["loud"].append(part.loud)
-            c["bark"] += part.loud
-            c["sent"] += 1
-            c["peak"] = max(c["peak"], part.peak)
-            self.cloud.send("/api/stick/clip", f"clip={part.clip}&part={part.n}",
-                            wav_bytes(part.pcm), "audio/wav")
+            if kind is None and best_animal >= self.animal_thr:
+                kind = "animal"
+        part.x16 = None
+        self.last = (time.strftime("%H:%M:%S"), round(best[0], 2), best[1], round(best[2], 2),
+                     {"dog": "Bark (Dog)", "animal": "Bark (High-Pitched Animal)"}.get(kind, ""))
+        if kind == "dog":
+            self.last_dog = time.time()
+            c["dog"] = True
+            self.upload(c, part, "dog")             # send it first: the website dates a recording by its first part
+            for h in c["held"]:
+                self.upload(c, h, "animal")
+            c["held"] = []
+            verdict = "UPLOAD Bark (Dog)"
+        elif kind == "animal":
+            if c["dog"] or time.time() - self.last_dog < 60:
+                self.upload(c, part, "animal")
+                verdict = "UPLOAD Bark (High-Pitched Animal)"
+            else:
+                c["held"].append(part)              # waits for a confirmed dog bark in this run
+                verdict = "held (animal sound; waiting for a confirmed dog bark)"
         else:
             self.dropped += 1
-            c["loud"].append(0)
-        part.x16 = None
-        log(f"YAMNet {part.clip} part {part.n}: bark {best[0]:.2f} "
-            f"(top other: {best[1]} {best[2]:.2f}) -> {'UPLOAD' if kept else 'deleted'}")
+            verdict = "deleted"
+        log(f"YAMNet {part.clip} part {part.n}: bark {best[0]:.2f}, animal {best_animal:.2f} "
+            f"(top other: {best[1]} {best[2]:.2f}) -> {verdict}")
         if part.last:
+            if c["held"]:
+                self.dropped += len(c["held"])
+                log(f"Recording {part.clip}: {len(c['held'])} animal-sound parts deleted (no dog bark confirmed)")
             if c["sent"]:
                 q = (f"clip={part.clip}&end=1&parts={part.n + 1}&bark={c['bark'] // 10}"
                      f"&peak={round(c['peak'])}&loud={','.join(map(str, c['loud']))}")
@@ -521,7 +554,7 @@ class Checker(threading.Thread):
                 if not self.q.empty():
                     self.handle(self.q.get())
                 r = self.score(x[start:start + YAM_WIN])
-                res.append([start // MIC_RATE, round(r[0], 2), r[1], round(r[2], 2)])
+                res.append([start // MIC_RATE, round(r[0], 2), r[1], round(r[2], 2), round(r[3], 2)])
             jp = path[:-4] + ".json"
             j = json.load(open(jp))
             j["yamnet"] = res
@@ -679,8 +712,8 @@ async function tick(){try{const j=await (await fetch('/status')).json();last=j;
  $('state').style.color=j.recording?'#e44':j.barking?'#fc3':'#999';
  $('info').innerHTML=[['Website',j.linked?'Linked':'NOT linked (type code '+j.code+' on app.barkmeter.com)'],
   ['Barks heard',j.barks],['Recordings',j.clips],['Uploads',j.up_ok+' ok, '+j.up_fail+' failed'+(j.queue?' ('+j.queue+' waiting)':'')],
-  ['YAMNet',j.yam_ok?(j.yam_conf+' parts uploaded, '+j.yam_drop+' deleted'+(j.yam_wait?' ('+j.yam_wait+' waiting)':'')):'<span style=color:#f66>'+j.yam_err+'</span>'],
-  ['Last check',j.yam_last?(j.yam_last[0]+' bark '+j.yam_last[1]+(j.yam_last[4]?' KEPT':' deleted')+' (top other: '+j.yam_last[2]+' '+j.yam_last[3]+')'):'none yet'],
+  ['YAMNet',j.yam_ok?(j.yam_conf+' parts uploaded ('+j.yam_dog+' Bark (Dog), '+j.yam_animal+' Bark (High-Pitched Animal)), '+j.yam_drop+' deleted'+(j.yam_wait?' ('+j.yam_wait+' waiting)':'')):'<span style=color:#f66>'+j.yam_err+'</span>'],
+  ['Last check',j.yam_last?(j.yam_last[0]+' bark '+j.yam_last[1]+' - '+(j.yam_last[4]||'not a bark')+' (top other: '+j.yam_last[2]+' '+j.yam_last[3]+')'):'none yet'],
   ['Wi-Fi',j.ssid+' ('+j.signal+'%)'],['Address',j.ip],['Version',j.version]].map(r=>'<tr><td class=dim>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('');
  btns($('scales'),SC,scale,i=>{scale=i;tick();});
  $('rec').disabled=j.test_left>0;$('rec').textContent=j.test_left>0?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
@@ -744,6 +777,7 @@ def run_web(lis, cloud, wifi, checker):
                      "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
                      "yam_ok": checker.model is not None, "yam_err": checker.error,
                      "yam_conf": checker.confirmed, "yam_drop": checker.dropped,
+                     "yam_dog": checker.dog, "yam_animal": checker.animal,
                      "yam_last": checker.last, "yam_wait": checker.q.qsize(), "yam_thr": checker.threshold,
                      "test_left": 0 if lis.test is None else 30 - len(lis.test) // (MIC_RATE * 2)}
                 return self.send(200, json.dumps(j), "application/json")

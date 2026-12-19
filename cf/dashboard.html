@@ -316,13 +316,21 @@
     $('rows').innerHTML = html;
   }
   const EVIDENCE_LABEL = { run: '30+ min run', sample: 'Evidence sample' };
+  // Detail only: which kinds of barking a listener heard in this incident (main totals just say "barking").
+  function kindLabel(e) {
+    const k = e.barkKinds || {};
+    const parts = [];
+    if (k.dog) parts.push('Bark (Dog)');
+    if (k.animal) parts.push('Bark (High-Pitched Animal)');
+    return parts.length ? '<div class="muted" style="font-size:12px;margin-top:3px">' + parts.join('<br>') + '</div>' : '';
+  }
   function rowHtml(e) {
     return [e].map(e =>
       '<tr><td>' + (e.bs || '') + '</td><td>' + esc(new Date(e.s).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })) + '</td>' +
       '<td>' + esc(R.fmtTime(e.s)) + '</td><td>' + esc(R.fmtTime(e.e)) + '</td>' +
       '<td>' + esc(R.fmtDur(e.durationMin)) + '</td><td>' + Math.round(e.density) + '%</td>' +
       '<td>' + (e.peakDb ? e.peakDb.toFixed(0) + ' dBFS' : '—') + '</td>' +
-      '<td><span class="pill' + (e.sustained || e.evidence ? ' sus' : '') + '">' + (EVIDENCE_LABEL[e.evidence] || (e.sustained ? 'Sustained' : 'Short')) + '</span></td>' +
+      '<td><span class="pill' + (e.sustained || e.evidence ? ' sus' : '') + '">' + (EVIDENCE_LABEL[e.evidence] || (e.sustained ? 'Sustained' : 'Short')) + '</span>' + kindLabel(e) + '</td>' +
       '<td>' + ((e.clipKeys || []).length ? e.clipKeys.map((k, i) => '<a href="/api/clip?key=' + encodeURIComponent(k) + '" target="_blank">▶ ' + (i + 1) + '</a>').join(' ') : '—') + '</td></tr>'
     ).join('');
   }
