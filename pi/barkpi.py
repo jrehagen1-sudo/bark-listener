@@ -58,7 +58,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 9
+VERSION = 10
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -446,6 +446,7 @@ class Checker(threading.Thread):
         self.last_dog = 0.0                 # time of the last confirmed Bark (Dog) part
         self.dog = self.animal = 0
         self.voices = 0                     # parts where people were the main sound (deleted here)
+        self.sound, self.sound_at = "", 0.0 # last confirmed kind of barking, for the live status
         try:
             from yamnet_np import YamNet
             t = time.time()
@@ -511,6 +512,9 @@ class Checker(threading.Thread):
         part.x16 = None
         self.last = (time.strftime("%H:%M:%S"), round(best[0], 2), best[1], round(best[2], 2),
                      {"dog": "Bark (Dog)", "animal": "Bark (High-Pitched Animal)"}.get(kind, ""))
+        if kind:
+            self.sound = "Bark (Dog)" if kind == "dog" else "Bark (High-Pitched Animal)"
+            self.sound_at = time.time()
         if kind == "dog":
             self.last_dog = time.time()
             c["dog"] = True
@@ -699,9 +703,6 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <div class='big' id='lvl'>--</div><div class='dim' id='state'></div>
 <div class='row' id='scales'></div><canvas id='g' width='480' height='160'></canvas>
 <table id='info'></table>
-<h3>What this listener sends</h3>
-<table id='keep'></table>
-<div class='dim'>Every sound is checked on this device by YAMNet first. Only barking leaves it.</div>
 <h3>Test clip</h3><button id='rec' style='background:#36c'>Record 30 s test clip</button>
 <div class='dim' id='recmsg'>Records what the mic hears for 30 s while listening goes on. Download it and send it to Claude for tuning.</div>
 <div id='tests'></div>
@@ -718,19 +719,13 @@ function draw(j){const c=$('g'),x=c.getContext('2d'),W=c.width,H=c.height,h=j.hi
  x.strokeStyle='#4cf';x.setLineDash([4,4]);x.beginPath();x.moveTo(0,y(j.trig));x.lineTo(W,y(j.trig));x.stroke();x.setLineDash([]);}
 async function tick(){try{const j=await (await fetch('/status')).json();last=j;
  $('code').textContent=j.code;$('lvl').textContent=j.level.toFixed(0)+' dB';
- $('state').textContent=j.recording?'RECORDING':j.barking?'Barking heard':'Listening';
- $('state').style.color=j.recording?'#e44':j.barking?'#fc3':'#999';
+ $('state').textContent=j.sound||'Listening';
+ $('state').style.color=j.sound?'#e44':'#999';
  $('info').innerHTML=[['Website',j.linked?'Linked':'NOT linked (type code '+j.code+' on app.barkmeter.com)'],
   ['Barks heard',j.barks],['Recordings',j.clips],['Uploads',j.up_ok+' ok, '+j.up_fail+' failed'+(j.queue?' ('+j.queue+' waiting)':'')],
-  ['YAMNet',j.yam_ok?('Checking every recording on this device'+(j.yam_wait?' ('+j.yam_wait+' waiting)':'')):'<span style=color:#f66>'+j.yam_err+'</span>'],
-  ['Last check',j.yam_last?(j.yam_last[0]+' bark '+j.yam_last[1]+' - '+(j.yam_last[4]||'not a bark')+' (top other: '+j.yam_last[2]+' '+j.yam_last[3]+')'):'none yet'],
+  ...(j.yam_ok?[]:[['YAMNet','<span style=color:#f66>'+j.yam_err+'</span>']]),
   ['Wi-Fi',j.ssid+' ('+j.signal+'%)'],['Address',j.ip],['Version',j.version]].map(r=>'<tr><td class=dim>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('');
  btns($('scales'),SC,scale,i=>{scale=i;tick();});
- $('keep').innerHTML=[['Bark (Dog)','Sent',j.yam_dog,'#3c3'],
-  ['Bark (High-Pitched Animal)','Sent only with a confirmed dog bark',j.yam_animal,'#3c3'],
-  ['People talking, TV, music','Deleted here, never sent',j.yam_voices,'#f66'],
-  ['Cars and all other sounds','Deleted here, never sent',Math.max(0,j.yam_drop-j.yam_voices),'#f66']]
-  .map(r=>'<tr><td>'+r[0]+'</td><td style="color:'+r[3]+'">'+r[1]+'</td><td class=dim>'+r[2]+' parts</td></tr>').join('');
  $('rec').disabled=j.test_left>0;$('rec').textContent=j.test_left>0?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
  $('tests').innerHTML=j.tests.map(t=>'<div><a style="color:#4cf" href="/tests/'+t.name+'" download>'+t.name+'</a> <span class=dim>'+t.spikes+' bark spikes'+(t.yam!==''?', YAMNet best bark '+t.yam:', YAMNet checking...')+'</span></div>').join('');
  btns($('sens'),SN,j.sens,async i=>{await fetch('/set?sens='+i,{method:'POST'});tick();});draw(j);}catch(e){$('state').textContent='No connection to the Pi';}}
@@ -792,6 +787,7 @@ def run_web(lis, cloud, wifi, checker):
                      "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
                      "yam_ok": checker.model is not None, "yam_err": checker.error,
                      "yam_conf": checker.confirmed, "yam_drop": checker.dropped,
+                     "sound": checker.sound if time.time() - checker.sound_at < 120 else "",
                      "yam_dog": checker.dog, "yam_animal": checker.animal, "yam_voices": checker.voices,
                      "yam_last": checker.last, "yam_wait": checker.q.qsize(), "yam_thr": checker.threshold,
                      "test_left": 0 if lis.test is None else 30 - len(lis.test) // (MIC_RATE * 2)}
