@@ -67,7 +67,6 @@ class ListenerService : Service() {
     @Volatile private var keepListening = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private val wave by lazy { WaveWaker(this) }
 
     private val cfg = EngineConfig()
     private val newSettings = AtomicReference<JSONObject?>(null)
@@ -143,7 +142,8 @@ class ListenerService : Service() {
         wifiLock = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "BarkMeter:upload").apply { setReferenceCounted(false); acquire() }
         listenThread = Thread({ listenLoop() }, "listener").apply { start() }
-        wave.start()
+        // Wave to wake was removed: clear its old notification channel from phones that had it
+        if (android.os.Build.VERSION.SDK_INT >= 26) (getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager).deleteNotificationChannel("wave")
         upload()
     }
 
@@ -177,7 +177,6 @@ class ListenerService : Service() {
     }
 
     private fun releaseLocks() {
-        wave.stop()
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
     }
