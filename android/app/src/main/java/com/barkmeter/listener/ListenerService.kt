@@ -45,7 +45,8 @@ class ListenerService : Service() {
         private const val RATE = 16000
         private const val FRAME = 16384               // samples per detection frame (1.024 s), same as the web Listener
         private const val MIN_BARK_FRAMES = 3         // seconds of barking needed before an episode is logged
-        private const val START_BARK_SEC = 10         // seconds of barking before recording starts (not recorded)
+        private const val START_BARK_SEC = 0          // recording opens at the first bark (Dec 2026: sparse barking never reached 10 s)
+        private const val KEEP_BARK_SEC = 10          // an episode's audio is kept if it is sustained or has this much barking
         private const val STOP_QUIET_SEC = 30         // seconds of quiet that stop a recording
         private const val KEEP_MINUTES = 5            // keep the first and the last 5 minutes of barking
         private const val PAD_FRAMES = 2              // seconds of quiet kept after the last bark in a file
@@ -306,13 +307,14 @@ class ListenerService : Service() {
                 // Recordings keep barking only: any frame with a human voice (or next to one) is muted.
                 val (voiceScore, voiceName) = Voice.score(cats)
                 val voice = voiceScore >= Voice.THRESHOLD
+                // Episode and recording gate first, so the bark that opens a recording is in it.
+                val eng = engine!!
+                eng.feed(t, s.bark, db)
+                recordStep(t, isBark, (cfg.frameSec * 1000).toLong())
                 val recording = gate.recording
                 mute.push(pcm, FRAME, voice, recording, isBark, t, toRecorder)
                 if (voice && recording && !voiceLogged) Live.log("Voice heard ($voiceName): muted in the recording")
                 voiceLogged = voice && recording
-                val eng = engine!!
-                eng.feed(t, s.bark, db)
-                recordStep(t, isBark, (cfg.frameSec * 1000).toLong())
 
                 Live.score = s.bark
                 Live.barkRaw = s.raw
@@ -377,14 +379,13 @@ class ListenerService : Service() {
     private fun newClip(index: Int, startMs: Long): AacWriter =
         AacWriter(File(clipDir, "seg-$index-" + System.currentTimeMillis() + ".m4a"), RATE, startMs)
 
-    /** Runs after each frame: opens and closes recording stretches (10 s of barking / 30 s of quiet). */
+    /** Runs after each frame: opens a recording stretch at a bark and closes it after 30 s of quiet. */
     private fun recordStep(t: Long, isBark: Boolean, frameMs: Long) {
         when (gate.feed(t, isBark, frameMs)) {
-            RecGate.Action.START -> Live.log("Recording started ($START_BARK_SEC s of barking heard)")
+            RecGate.Action.START -> if (!loggedStart) { loggedStart = true; Live.log("Recording started (first bark)") }
             RecGate.Action.STOP -> {
                 mute.flush(toRecorder)
                 recorder?.endStretch()
-                Live.log("Recording paused ($STOP_QUIET_SEC s of quiet; the quiet is not kept)")
             }
             null -> {}
         }
@@ -392,7 +393,10 @@ class ListenerService : Service() {
 
     /* ================================================================ episodes */
 
+    private var loggedStart = false
+
     private fun onEpisodeStart(t: Long) {
+        loggedStart = false
         val iso = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(t))
         episodeId = "E" + iso + "-" + (1..4).map { "0123456789abcdefghijklmnopqrstuvwxyz".random() }.joinToString("")
         recorder = BarkRecorder(
@@ -432,8 +436,11 @@ class ListenerService : Service() {
             .put("sessionId", prefs.sessionId ?: "")
         outbox.add(JSONObject().put("type", "episode").put("data", row))
 
+        // Audio is kept only for sustained episodes or ones with 10+ s of barking; brief bursts are dropped here.
+        val keepAudio = ep.sustained || ep.barkSeconds >= KEEP_BARK_SEC
         // First and last 5 minutes of barking. The last file is written on the encoder thread.
-        val queueClips = { files: List<AacWriter> ->
+        val queueClips = { all: List<AacWriter> ->
+            val files = if (keepAudio) all else { all.forEach { it.file.delete() }; emptyList() }
             val hms = SimpleDateFormat("HHmmss", Locale.US)
             files.forEachIndexed { i, w ->
                 val name = id + "_" + String.format(Locale.US, "%02d", i + 1) + "_" + hms.format(Date(w.startedAt)) + ".m4a"
@@ -442,7 +449,7 @@ class ListenerService : Service() {
                     outbox.add(JSONObject().put("type", "clip").put("episodeId", id).put("name", name).put("file", f.path).put("mime", "audio/mp4"))
                 }
             }
-            Live.log(if (files.isEmpty()) "No recording kept (under $START_BARK_SEC s of barking)" else "${files.size} clip(s) queued")
+            Live.log(if (files.isEmpty()) "No recording kept (short burst, under $KEEP_BARK_SEC s of barking)" else "${files.size} clip(s) queued")
             Live.queue = outbox.count()
             upload()
         }

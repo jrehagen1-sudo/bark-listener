@@ -69,6 +69,17 @@ class EngineTest {
     }
 
     @Test
+    fun gateWithZeroStartOpensOnFirstBarkEachTime() {
+        val g = RecGate(0, 30)
+        var t = 0L
+        assertEquals(RecGate.Action.START, g.feed(t, true, frame)); t += frame
+        var stop: RecGate.Action? = null
+        repeat(35) { g.feed(t, false, frame)?.let { stop = it }; t += frame }
+        assertEquals(RecGate.Action.STOP, stop)
+        assertEquals(RecGate.Action.START, g.feed(t, true, frame))   // a lone bark 36 s later opens a new stretch
+    }
+
+    @Test
     fun gateResetsBarkCountAfterLongQuiet() {
         val g = RecGate(10, 30)
         var t = 0L
