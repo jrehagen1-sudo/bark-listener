@@ -311,6 +311,14 @@ async function stickAuth(req, env, url) {
   } else if (!safeEqual(h, row.secret_hash)) {
     return { err: errRes('Wrong device key. Unlink this Stick on the website, then restart it.', 403) };
   }
+  // The Raspberry Pi listener shares the Stick's API; name it for what it is, here and in its open session.
+  if (/^BarkPi\//.test(req.headers.get('user-agent') || '') && row.name === 'Bark Stick ' + code) {
+    row.name = 'Bark Pi ' + code;
+    await env.DB.batch([
+      env.DB.prepare('UPDATE sticks SET name = ? WHERE code = ?').bind(row.name, code),
+      env.DB.prepare('UPDATE listen_sessions SET device = ?, updated = ?, dirty = 1 WHERE id = ?').bind(row.name, Date.now(), row.session_id || '')
+    ]);
+  }
   return { row };
 }
 

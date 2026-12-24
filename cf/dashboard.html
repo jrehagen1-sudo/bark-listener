@@ -21,6 +21,8 @@
   .status{font-size:13px;color:var(--muted);margin-left:auto;display:flex;align-items:center;gap:6px}
   .dot{width:9px;height:9px;border-radius:50%;background:#aaa}
   .dot.on{background:var(--ok)}
+  #liveDev{display:block;overflow-wrap:anywhere}
+  #liveDev:empty{display:none}
   .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
   .kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
   .kpi b{display:block;font-size:24px;color:var(--accent);line-height:1.2}
@@ -106,7 +108,7 @@
     </span>
     <button id="refresh">Refresh</button>
     <button id="pdfBtn" class="primary">Download PDF report</button>
-    <span class="status"><span class="dot" id="liveDot"></span><span id="liveTxt">Checking listener…</span></span>
+    <span class="status"><span class="dot" id="liveDot"></span><span><span id="liveTxt">Checking listener…</span><span id="liveDev"></span></span></span>
   </div>
 
   <div class="card" id="meter" title="Tap for history">
@@ -516,12 +518,25 @@
   $('tlNext').onclick = () => { tl.m++; if (tl.m > 11) { tl.m = 0; tl.y++; } renderTimeline(); };
   $('tlBack').onclick = () => { if (tl.h !== null) tl.h = null; else tl.d = null; renderTimeline(); };
 
+  // Listener type for the status line. Phones can be renamed, so a custom name gets the type in front.
+  function deviceType(name) {
+    const n = String(name || '').trim();
+    if (!n || n === 'Listener') return 'Unknown device';
+    return /\bandroid\b|^bark (stick|pi)\b/i.test(n) ? n : 'Android · ' + n;
+  }
+
   function showLive() {
-    const last = data.sessions.map(s => ({ s: s, t: Date.parse(s.lastBeat || s.start) }))
-      .filter(x => isFinite(x.t)).sort((a, b) => b.t - a.t)[0];
-    if (!last) { $('liveTxt').textContent = 'Listener has not run yet'; return; }
+    $('liveDev').textContent = '';
+    const beats = data.sessions.map(s => ({ s: s, t: Date.parse(s.lastBeat || s.start) }))
+      .filter(x => isFinite(x.t)).sort((a, b) => b.t - a.t);
+    const last = beats[0];
+    if (!last) { $('liveDot').className = 'dot'; $('liveTxt').textContent = 'Listener has not run yet'; return; }
     const mins = Math.round((Date.now() - last.t) / 60000);
-    const online = last.s.status === 'Running' && mins <= 12;
+    const isOn = (x) => x.s.status === 'Running' && Math.round((Date.now() - x.t) / 60000) <= 12;
+    const online = isOn(last);
+    // Every listener that is online now, or the last one seen when none is.
+    const shown = online ? beats.filter(isOn) : [last];
+    $('liveDev').textContent = 'Device: ' + [...new Set(shown.map(x => deviceType(x.s.device)))].join(', ');
     $('liveDot').className = 'dot' + (online ? ' on' : '');
     $('liveTxt').textContent = online
       ? 'Listener online · checked in ' + (mins <= 1 ? 'just now' : mins + ' min ago')
