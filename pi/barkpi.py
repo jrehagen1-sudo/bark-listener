@@ -48,13 +48,19 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
     On the same Wi-Fi, open http://<hostname>.local (or the Pi's IP): live level,
     history graph, counters, sensitivity, "Check for update", "Change Wi-Fi".
 
+  Listen live and mic boost
+    "Listen live" on the local page plays what the mic hears on the phone (about 2 s behind,
+    stops by itself after 5 minutes). It stays on the home network; nothing is saved or uploaded.
+    "Mic boost" (-10 to +30 dB) changes the sound before everything else: detector, YAMNet,
+    recordings and Listen live.
+
   Updates
     Once an hour (when not recording) it downloads pi/barkpi.py from the
     bark-listener GitHub repo. If that copy has a higher VERSION and is valid
     Python, it replaces this file and restarts (the barkpi service brings it back).
 
   Run:  sudo python3 barkpi.py          (root is needed for the LED only)
-  Settings (optional) in /etc/barkpi.conf, one per line:  sens=1  mic=plughw:0,0
+  Settings (optional) in /etc/barkpi.conf, one per line:  sens=1  gain=0  mic=plughw:0,0
 """
 
 import array, collections, json, math, os, queue, secrets, subprocess, sys, threading, time
@@ -64,7 +70,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 15
+VERSION = 16
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -79,6 +85,8 @@ SPIKE_MAX_BLOCKS = 3
 SPIKES_NEEDED = 3
 SPIKE_WINDOW_MS = 5000
 HELLO_EVERY = 300
+GAIN_MIN, GAIN_MAX = -10, 30         # mic boost range, dB
+LIVE_BLOCKS = 50                    # "Listen live": newest 5 s kept in memory
 HIST_POINTS = 120
 HIST_BLOCKS = [5, 50, 300]          # 100 ms blocks per graph point: 1 MIN, 10 MIN, 1 HR
 AP_IP = "10.42.0.1"                 # NetworkManager's address for a shared (hotspot) connection
@@ -103,7 +111,7 @@ def log(*a):
 
 # ---------------- settings, code and key ----------------
 def read_conf():
-    conf = {"sens": "1", "mic": "plughw:0,0"}
+    conf = {"sens": "1", "gain": "0", "mic": "plughw:0,0"}
     try:
         for line in open(CONF_FILE):
             if "=" in line and not line.strip().startswith("#"):
@@ -276,6 +284,10 @@ class Listener:
         self.part16 = []                               # this part's 16 kHz blocks (for YAMNet)
         self.part_spikes = []                          # block index in the part where each bark spike started
         self.checker = None
+        self.gain = self.gain_used = 0      # mic boost in dB: wanted, and in effect
+        self.clipped = 0                    # time of the last distorted (too loud) block
+        self.live = collections.deque(maxlen=LIVE_BLOCKS)      # (number, 100 ms of 16 kHz audio)
+        self.live_n = 0
         self.set_sens(sens)
 
     def start_test(self, learn=False):
@@ -285,6 +297,19 @@ class Listener:
 
     def set_sens(self, sens):
         self.sens = max(0, min(2, sens))
+
+    def set_gain(self, db):
+        self.gain = max(GAIN_MIN, min(GAIN_MAX, int(db)))
+
+    def live_since(self, n):
+        """Audio blocks after number n (newest 1 s for a new listener): (last number, bytes)."""
+        blocks = list(self.live)
+        if not blocks:
+            return 0, b""
+        newest = blocks[-1][0]
+        if n <= 0 or n > newest:
+            n = newest - 10
+        return newest, b"".join(b.tobytes() for k, b in blocks if k > n)
 
     def start_clip(self, now):
         self.recording = True
@@ -331,6 +356,16 @@ class Listener:
 
     def process(self, x16, now):
         """x16: one 100 ms block of 16 kHz audio (numpy int16)."""
+        g = self.gain
+        if g != self.gain_used:
+            self.floor += g - self.gain_used    # the noise floor moves with the boost, so a change isn't heard as barking
+            self.gain_used = g
+        if g:
+            x16 = np.clip(x16.astype(np.float32) * 10 ** (g / 20), -32768, 32767).astype("<i2")
+        if int(x16.max()) >= 32700 or int(x16.min()) <= -32700:
+            self.clipped = time.time()
+        self.live_n += 1
+        self.live.append((self.live_n, x16))
         x8 = ((x16[0::2].astype(np.int32) + x16[1::2]) // 2).astype("<i2")   # 8 kHz for the detector and uploads
         raw = x8.tobytes()
         # Level of the sample-to-sample change ("first difference"). That works as a treble filter:
@@ -768,6 +803,10 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <div class='row' id='scales'></div><canvas id='g' width='480' height='110'></canvas>
 <table id='info'></table>
 <details id='cfg' style='margin-top:18px;border-top:1px solid #333;padding-top:6px'><summary style='font-size:17px;font-weight:bold;cursor:pointer;padding:8px 0'>Settings</summary>
+<h3>Listen live</h3><button id='live' style='background:#36c'>Listen live</button>
+<div class='dim' id='livemsg'>Plays what the mic hears on this phone, about 2 seconds behind. Nothing is saved or uploaded. Use it to tune for the dog, not to listen to people.</div>
+<h3>Mic boost: <span id='gainv'></span></h3><input type='range' id='gain' min='%GMIN%' max='%GMAX%' step='1' style='padding:0'>
+<div class='dim' id='gainmsg'></div>
 <h3>Learn this dog</h3><button id='learn' style='background:#a3a'>Learn this dog (30 s)</button>
 <div class='dim' id='learnmsg'>Press while the dog is barking. Only bark fingerprints stay on this device; no audio is kept or uploaded.</div>
 <button id='forget' style='background:#333;display:none'>Forget the learned dog</button>
@@ -812,7 +851,31 @@ async function tick(){try{const j=await (await fetch('/status')).json();last=j;
  $('forget').style.display=j.learned?'block':'none';
  $('rec').disabled=j.test_left>0;$('rec').textContent=(j.test_left>0&&!j.learning)?'Recording test clip... '+j.test_left+' s':'Record 30 s test clip';
  $('tests').innerHTML=j.tests.map(t=>'<div><a style="color:#4cf" href="/tests/'+t.name+'" download>'+t.name+'</a> <span class=dim>'+t.spikes+' bark spikes'+(t.yam!==''?', YAMNet best bark '+t.yam:', YAMNet checking...')+'</span></div>').join('');
- btns($('sens'),SN,j.sens,async i=>{await fetch('/set?sens='+i,{method:'POST'});tick();});draw(j);}catch(e){$('state').textContent='No connection to the Pi';}}
+ btns($('sens'),SN,j.sens,async i=>{await fetch('/set?sens='+i,{method:'POST'});tick();});gainUI(j);draw(j);}catch(e){$('state').textContent='No connection to the Pi';}}
+const GOK='Slide right if the dog sounds faint, left if it sounds harsh. If you taught it your dog, tap Learn again after a change.';
+const gl=v=>(v>0?'+':'')+v+' dB';let gHold=0;
+function gainUI(j){if(Date.now()>gHold){$('gain').value=j.gain;$('gainv').textContent=gl(j.gain);}
+ $('gainmsg').textContent=j.clip?'Too loud: the sound is distorting. Slide left.':GOK;$('gainmsg').style.color=j.clip?'#f66':'#999';}
+$('gain').oninput=()=>{gHold=Date.now()+60000;$('gainv').textContent=gl(+$('gain').value);};
+$('gain').onchange=async()=>{gHold=Date.now()+3000;try{await fetch('/set?gain='+$('gain').value,{method:'POST'});}catch(e){}};
+/* Listen live: short pieces of raw 16 kHz sound, joined and played one after another. */
+let L=null;const LTXT=$('livemsg').textContent;
+function liveStop(m){if(!L)return;const o=L;L=null;clearTimeout(o.t);try{o.ctx.close();}catch(e){}
+ $('live').textContent='Listen live';$('live').style.background='#36c';$('livemsg').textContent=m||LTXT;}
+async function livePoll(o){if(L!==o)return;if(Date.now()>o.end)return liveStop('Stopped after 5 minutes. Tap to listen again.');
+ try{const r=await fetch('/live?after='+o.n),b=await r.arrayBuffer();if(L!==o)return;if(!r.ok)throw 0;
+  o.n=+r.headers.get('X-Block')||0;o.bad=0;const d=new DataView(b),n=b.byteLength>>1;
+  if(n){const f=o.ctx.sampleRate/16000,buf=o.ctx.createBuffer(1,Math.round(n*f),o.ctx.sampleRate),c=buf.getChannelData(0);
+   const v=i=>i<0?o.prev:d.getInt16(Math.min(i,n-1)*2,true)/32768;
+   for(let i=0;i<c.length;i++){const p=(i+1)/f-1,k=Math.floor(p),a=v(k);c[i]=a+(v(k+1)-a)*(p-k);}
+   o.prev=v(n-1);const now=o.ctx.currentTime;if(o.at<now+0.05)o.at=now+1;if(o.at>now+4)o.at=now+1;
+   const s=o.ctx.createBufferSource();s.buffer=buf;s.connect(o.ctx.destination);s.start(o.at);o.at+=buf.duration;o.played=(o.played||0)+n;}
+ }catch(e){if(L!==o)return;if(++o.bad>8)return liveStop('Lost the connection to the Pi. Tap to try again.');}
+ o.t=setTimeout(()=>livePoll(o),500);}
+$('live').onclick=()=>{if(L)return liveStop();try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch(e){}
+ const ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.resume)ctx.resume();
+ L={ctx,n:0,at:0,prev:0,bad:0,end:Date.now()+300000};$('live').textContent='Stop listening';$('live').style.background='#a33';
+ $('livemsg').textContent='Playing. No sound? Turn the volume up and silent mode off. If it squeals, move the phone away from the mic.';livePoll(L);};
 $('rec').onclick=async()=>{await fetch('/test',{method:'POST'});};
 $('learn').onclick=async()=>{await fetch('/learn',{method:'POST'});};
 $('forget').onclick=async()=>{if(confirm('Forget the learned dog?'))await fetch('/forget',{method:'POST'});};
@@ -863,13 +926,14 @@ def run_web(lis, cloud, wifi, checker):
                     return self.send(200, setup_page(wifi))
                 return self.send(302, "", extra={"Location": f"http://{AP_IP}/"})   # phones' captive-portal check
             if path == "/":
-                page = (STATUS_PAGE.replace("%STYLE%", STYLE).replace("%AP%", wifi.ap_name).replace("%APIP%", AP_IP))
+                page = (STATUS_PAGE.replace("%STYLE%", STYLE).replace("%AP%", wifi.ap_name).replace("%APIP%", AP_IP)
+                        .replace("%GMIN%", str(GAIN_MIN)).replace("%GMAX%", str(GAIN_MAX)))
                 return self.send(200, page)
             if path == "/status":
                 j = {"code": cloud.code, "version": VERSION, "level": lis.level, "trig": lis.trig,
                      "barking": lis.bark_active, "recording": lis.recording, "barks": lis.barks, "clips": lis.clips,
                      "up_ok": cloud.up_ok, "up_fail": cloud.up_fail, "queue": cloud.q.qsize(),
-                     "linked": cloud.linked, "sens": lis.sens, "ssid": wifi.ssid, "signal": wifi.signal,
+                     "linked": cloud.linked, "sens": lis.sens, "gain": lis.gain, "clip": time.time() - lis.clipped < 2, "ssid": wifi.ssid, "signal": wifi.signal,
                      "ip": wifi.ip, "hist": lis.hist, "tests": list_tests(),
                      "verdicts": {t: v for t, v in checker.results.items()},
                      "yam_ok": checker.model is not None, "yam_err": checker.error,
@@ -881,6 +945,13 @@ def run_web(lis, cloud, wifi, checker):
                      "yam_last": checker.last, "yam_wait": checker.q.qsize(), "yam_thr": checker.threshold,
                      "test_left": 0 if lis.test is None else 30 - len(lis.test) // (MIC_RATE * 2)}
                 return self.send(200, json.dumps(j), "application/json")
+            if path == "/live":
+                try:
+                    after = int(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("after", ["0"])[0])
+                except ValueError:
+                    after = 0
+                n, pcm = lis.live_since(after)
+                return self.send(200, pcm, "application/octet-stream", {"X-Block": str(n)})
             if path.startswith("/tests/"):
                 name = os.path.basename(path)
                 fp = os.path.join(TEST_DIR, name)
@@ -906,6 +977,12 @@ def run_web(lis, cloud, wifi, checker):
                 if "sens" in q:
                     lis.set_sens(int(q["sens"][0]))
                     save_conf("sens", str(lis.sens))
+                if "gain" in q:
+                    try:
+                        lis.set_gain(q["gain"][0])
+                    except ValueError:
+                        return self.send(400, "bad gain", "text/plain")
+                    save_conf("gain", str(lis.gain))
                 return self.send(200, "ok", "text/plain")
             if path.path == "/test":
                 lis.start_test()
@@ -1055,6 +1132,12 @@ def main():
     threading.Thread(target=hello_loop, daemon=True).start()
 
     lis = Listener(cloud, led, sens)
+    try:
+        lis.set_gain(conf.get("gain", "0") or 0)
+        lis.floor += lis.gain
+        lis.gain_used = lis.gain
+    except ValueError:
+        pass
     ensure_files()
     checker = Checker(cloud, float(conf.get("yam", "0.35") or 0.35))
     checker.start()
