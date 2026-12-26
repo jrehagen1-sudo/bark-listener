@@ -245,4 +245,65 @@ class BoostTest {
         val out = record("BBqqqq", keep = 10)   // episode ends without a stretch stop
         assertEquals(listOf<Short>(1, 2, 3), out[0].frames)
     }
+
+    /* ---------------------------------------------------------------- 4 barks within 10 s */
+
+    /** Feeds spikes at these times (ms), each in its own barking frame. */
+    private fun patternOf(vararg ms: Long, bark: Boolean = true): BarkPattern {
+        val p = BarkPattern()
+        for (t in ms) p.feed(listOf(t), bark, t + 500)
+        return p
+    }
+
+    @Test
+    fun fourBarksInTenSecondsMeetThePattern() = assertTrue(patternOf(0, 3000, 6000, 10_000).met)
+
+    @Test
+    fun sparseOrTooFewBarksDoNot() {
+        assertFalse(patternOf(0, 1000, 2000).met)
+        assertFalse(patternOf(0, 3500, 7000, 10_500, 14_000, 17_500).met)
+        assertFalse(patternOf(0, 1000, 2000, 3000, bark = false).met)
+    }
+
+    @Test
+    fun patternStaysMetUntilReset() {
+        val p = patternOf(0, 1000, 2000, 3000)
+        p.feed(listOf(60_000L), true, 60_500)
+        assertTrue(p.met)
+        p.reset()
+        assertFalse(p.met)
+    }
+
+    @Test
+    fun spikeAtFrameEdgeCountsWithTheNextFrame() {
+        val p = BarkPattern()
+        p.feed(listOf(100L, 950L), false, 1000)   // only the second is within 200 ms of the edge
+        p.feed(emptyList(), true, 2000)
+        assertEquals(1, p.best)
+    }
+
+    /** Low hum with [n] short high-pitched bursts, 0.12 s each, one every [everySec]. */
+    private fun bursts(n: Int, everySec: Double, sec: Int): Int {
+        val d = SpikeDetector(16000)
+        val frame = ShortArray(16384)
+        var found = 0
+        for (f in 0 until sec * 16000 / frame.size) {
+            for (i in frame.indices) {
+                val t = (f * frame.size + i) / 16000.0
+                val k = ((t - 1) / everySec).toInt()
+                val on = t >= 1 && k < n && (t - 1) - k * everySec < 0.12
+                val v = 1000 * Math.sin(2 * Math.PI * 60 * t) + (if (on) 8000 * Math.sin(2 * Math.PI * 1500 * t) else 0.0)
+                frame[i] = v.toInt().toShort()
+            }
+            found += d.feed(frame, frame.size).size
+        }
+        return found
+    }
+
+    @Test
+    fun countsEachBurstOnce() {
+        assertEquals(0, bursts(0, 1.0, 10))
+        assertEquals(4, bursts(4, 0.5, 10))
+        assertEquals(6, bursts(6, 1.3, 12))
+    }
 }

@@ -47,6 +47,8 @@ class ListenerService : Service() {
         private const val MIN_BARK_FRAMES = 3         // seconds of barking needed before an episode is logged
         private const val START_BARK_SEC = 0          // recording opens at the first bark (Dec 2026: sparse barking never reached 10 s)
         private const val KEEP_BARK_SEC = 10          // an episode's audio is kept if it is sustained or has this much barking
+        private const val PATTERN_BARKS = 4           // an episode needs this many separate barks...
+        private const val PATTERN_SEC = 10            // ...within this many seconds, or it is dropped (clangs, bangs)
         private const val STOP_QUIET_SEC = 30         // seconds of quiet that stop a recording
         private const val KEEP_MINUTES = 5            // keep the first and the last 5 minutes of barking
         private const val PAD_FRAMES = 2              // seconds of quiet kept after the last bark in a file
@@ -196,6 +198,8 @@ class ListenerService : Service() {
     private var engine: BarkEngine? = null
     private val gate = RecGate(START_BARK_SEC, STOP_QUIET_SEC)
     private val mute = SpeechMute(FRAME)
+    private var spikes = SpikeDetector(RATE)
+    private var pattern = BarkPattern(PATTERN_BARKS, PATTERN_SEC * 1000L)
     private var voiceLogged = false
     private var recorder: BarkRecorder<AacWriter>? = null
     private val encoder = Executors.newSingleThreadExecutor()
@@ -243,6 +247,8 @@ class ListenerService : Service() {
             engine = BarkEngine(cfg, { t -> onEpisodeStart(t) }, { ep -> onEpisodeEnd(ep) })
             gate.reset()
             mute.reset()
+            spikes = SpikeDetector(RATE)
+            pattern = BarkPattern(PATTERN_BARKS, PATTERN_SEC * 1000L)
             voiceLogged = false
 
             val startedAt = System.currentTimeMillis()
@@ -269,6 +275,7 @@ class ListenerService : Service() {
                 val t = System.currentTimeMillis() - FRAME * 1000L / RATE
 
                 applyNewSettings()
+                val spikeTimes = spikes.feed(pcm, FRAME).map { t + it * 1000L / RATE }
 
                 var sum = 0.0
                 for (i in 0 until FRAME) {
@@ -310,6 +317,9 @@ class ListenerService : Service() {
                 // Episode and recording gate first, so the bark that opens a recording is in it.
                 val eng = engine!!
                 eng.feed(t, s.bark, db)
+                val hadPattern = pattern.met
+                pattern.feed(spikeTimes, isBark, t + FRAME * 1000L / RATE)
+                if (pattern.met && !hadPattern) Live.log("Bark pattern confirmed ($PATTERN_BARKS barks within $PATTERN_SEC s)")
                 recordStep(t, isBark, (cfg.frameSec * 1000).toLong())
                 val recording = gate.recording
                 mute.push(pcm, FRAME, voice, recording, isBark, t, toRecorder)
@@ -397,6 +407,7 @@ class ListenerService : Service() {
 
     private fun onEpisodeStart(t: Long) {
         loggedStart = false
+        pattern.reset()
         val iso = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(t))
         episodeId = "E" + iso + "-" + (1..4).map { "0123456789abcdefghijklmnopqrstuvwxyz".random() }.joinToString("")
         recorder = BarkRecorder(
@@ -407,7 +418,7 @@ class ListenerService : Service() {
                 try { encoder.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) { job() }
             }
         )
-        Live.log("Barking started (logging)")
+        Live.log("Possible barking: waiting for $PATTERN_BARKS barks within $PATTERN_SEC s")
     }
 
     private fun onEpisodeEnd(ep: Episode) {
@@ -420,6 +431,12 @@ class ListenerService : Service() {
         if (!ep.loggable) {
             rec?.finish { files -> files.forEach { it.file.delete() } }
             Live.log("Ignored a brief detection (under ${cfg.minBarks} s of barking)")
+            return
+        }
+        // No bark pattern: probably clanging or another noise that only sounds like a bark. Nothing is logged or sent.
+        if (!pattern.met) {
+            rec?.finish { files -> files.forEach { it.file.delete() } }
+            Live.log("Ignored: no bark pattern (most was ${pattern.best} within $PATTERN_SEC s, needs $PATTERN_BARKS)")
             return
         }
         val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }

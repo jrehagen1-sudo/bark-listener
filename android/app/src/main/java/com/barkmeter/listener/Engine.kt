@@ -130,6 +130,98 @@ class RecGate(startSec: Int, stopSec: Int) {
     }
 }
 
+/**
+ * Counts separate barks: each sharp jump in loudness is one spike. Works on the sample-to-sample change
+ * (a simple treble filter, same as the Pi listener), so hum, wind and traffic rumble don't hide the barks.
+ * Runs across frame edges; feed every frame in order.
+ */
+class SpikeDetector(rate: Int) {
+    private val block = rate / 25                       // 40 ms
+    private val refractory = 6                          // blocks: at most one spike per 240 ms
+    private var sum = 0.0
+    private var n = 0
+    private var prev = 0f
+    private var floor = -60.0
+    private var inSpike = false
+    private var peak = -120.0
+    private var valley = -120.0                         // quietest point since the last spike
+    private var recent = -120.0                         // loudness of recent spikes, fading slowly
+    private var since = 1000
+
+    /** Returns where spikes started, as sample offsets into this frame. */
+    fun feed(pcm: ShortArray, count: Int): List<Int> {
+        val out = ArrayList<Int>()
+        for (i in 0 until count) {
+            val x = pcm[i] / 32768f
+            val d = (x - prev).toDouble()
+            prev = x
+            sum += d * d
+            if (++n < block) continue
+            val db = 10 * kotlin.math.log10(sum / n + 1e-12)
+            sum = 0.0; n = 0
+            since++
+            // The noise floor falls quickly and rises slowly, so barking doesn't lift it.
+            floor = if (db < floor) floor + (db - floor) * 0.3 else minOf(floor + 0.01, -25.0)
+            recent -= FADE_DB
+            if (inSpike) {
+                peak = max(peak, db)
+                recent = max(recent, db)
+                if (db < peak - DROP_DB) { inSpike = false; valley = db }
+                continue
+            }
+            valley = minOf(valley, db)
+            // Echoes and rattle after a bang are much quieter than the bang, or never dip in between: not counted.
+            if (db > max(floor + RISE_DB, MIN_DB) && db > valley + DROP_DB && db > recent - ECHO_DB && since >= refractory) {
+                inSpike = true; peak = db; since = 0
+                recent = max(recent, db)
+                out.add(max(0, i + 1 - block))
+            }
+        }
+        return out
+    }
+
+    private companion object {
+        const val RISE_DB = 11.0                        // jump above the noise floor that counts as a spike
+        const val DROP_DB = 8.0                         // fall that ends a spike, and rise needed for the next
+        const val ECHO_DB = 12.0                        // quieter than recent spikes by this much = an echo
+        const val FADE_DB = 0.12                        // per 40 ms block (3 dB a second)
+        const val MIN_DB = -58.0
+    }
+}
+
+/**
+ * The bark pattern rule: an episode is trusted only once it has [need] barks inside [windowMs].
+ * A bark = a spike in a frame the sound model called barking. A spike in the last [edgeMs] of a frame
+ * also counts when the next frame is barking (the bark itself is then mostly in that next frame).
+ */
+class BarkPattern(private val need: Int = 4, private val windowMs: Long = 10_000, private val edgeMs: Long = 200) {
+    private val times = ArrayDeque<Long>()
+    private var edge: List<Long> = emptyList()
+    var met = false
+        private set
+    /** Most barks heard in any one window of this episode. */
+    var best = 0
+        private set
+
+    /** New episode. A spike just before it (at the edge of the previous frame) is kept. */
+    fun reset() {
+        times.clear(); met = false; best = 0
+    }
+
+    /** spikes = start times (epoch ms) in the frame that ends at [frameEnd]. */
+    fun feed(spikes: List<Long>, isBark: Boolean, frameEnd: Long) {
+        if (isBark) {
+            for (t in edge + spikes) {
+                times.addLast(t)
+                while (t - times.first() > windowMs) times.removeFirst()
+                best = max(best, times.size)
+                if (times.size >= need) met = true
+            }
+            edge = emptyList()
+        } else edge = spikes.filter { frameEnd - it <= edgeMs }
+    }
+}
+
 /** One recording file. AacWriter implements it; tests use a fake. */
 interface ClipOut {
     fun write(pcm: ShortArray, count: Int)
