@@ -389,7 +389,11 @@ async function handleStickDevice(req, env, url, ctx) {
     // First part of a new recording. The request finishes as the 10 s part ends.
     const recStart = nowMs - (part + 1) * STICK_SEG_SEC * 1000;
     // The Pi (v17+) sends pre=1: its recording already includes the barks that started it.
-    const lead = url.searchParams.get('pre') === '1' ? 0 : STICK_TRIGGER_SEC;
+    // The Stick (4-spikes rule) sends lead= the seconds between its first spike and the recording's start.
+    const leadRaw = url.searchParams.get('lead');
+    const lead = url.searchParams.get('pre') === '1' ? 0
+      : /^\d+$/.test(leadRaw || '') ? Math.min(STICK_TRIGGER_SEC, Number(leadRaw)) : STICK_TRIGGER_SEC;
+    const leadBark = leadRaw ? Math.min(4, lead) : lead;     // 4 spikes = at most 4 seconds with barking
     const barkStart = recStart - lead * 1000;
     // Same episode as the Stick's last recording if barking resumed within the gap (default 60 s),
     // including the back-to-back recordings the Stick makes every 5 minutes while barking goes on.
@@ -404,7 +408,7 @@ async function handleStickDevice(req, env, url, ctx) {
       epId = 'E' + 'stick-' + row.code + '-' + clip;
       await logEpisode(env, owner, {
         id: epId, start: new Date(barkStart).toISOString(), end: new Date(nowMs).toISOString(),
-        barkSeconds: lead, peakConf: 0, avgConf: 0, peakDb: 0, sustained: false,
+        barkSeconds: leadBark, peakConf: 0, avgConf: 0, peakDb: 0, sustained: false,
         device: row.name, sessionId: row.session_id || ''
       });
     }

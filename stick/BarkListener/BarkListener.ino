@@ -9,10 +9,9 @@
   - Screen: live level (dB), noise floor, trigger level, counters,
     and a scrolling history graph (1 min / 10 min / 1 hr).
   - Recording rules:
-      * a bark = a short, sharp, high-pitched spike: loud for 0.1-0.3 s above the
-        noise floor, then quiet again (a truck or a long rumble is not a bark)
-      * barking = 3 or more bark spikes within 5 s
-      * starts after 10 s of barking
+      * a spike = a sharp jump in loudness, however long it rings on
+        (a truck or a long rumble swells slowly, so it is not a string of spikes)
+      * 4 spikes within 10 s start a recording (same rule as the Pi and Android)
       * while barking continues, each recording is max 5 minutes,
         then a new recording starts right away
       * stops after 30 s of quiet (rounded up to the next 10 s file)
@@ -31,7 +30,7 @@
 
   Cloud (app.barkmeter.com, Authorization: Bearer <key>)
     POST /api/stick/hello?code=XXXXXX            check-in (every 5 min)
-    POST /api/stick/clip?code=&clip=&part=N      one 10 s WAV per part
+    POST /api/stick/clip?code=&clip=&part=N&lead=S   one 10 s WAV per part (lead = seconds of barking before the start)
     POST /api/stick/clip?code=&clip=&end=1&parts=&bark=&peak=&loud=a,b,c   (loud blocks per part)
 
   Buttons
@@ -100,16 +99,11 @@ constexpr int      POOL_MAX      = 30;                  // up to 3 s of buffer
 constexpr uint32_t KEEP_FREE_HEAP = 130000;             // leave room for Wi-Fi + HTTPS
 
 // ---------- recording rules ----------
-constexpr uint32_t TRIGGER_MS    = 10000;  // 10 s of barking starts a recording
-constexpr uint32_t GAP_MS        = 3000;   // pauses shorter than this = same barking
 constexpr uint32_t STOP_QUIET_MS = 30000;  // 30 s quiet stops it
-constexpr float    MIN_TRIGGER_DB = -50.0f; // never trigger below this level
-const float  SENS_DB[3]   = {10.0f, 15.0f, 20.0f};   // dB above noise floor
-// Bark shape (tuned Dec 2026 on a test clip: barks ~0.14 s, every ~0.7 s, ~2 kHz vs ~0.8 kHz for other noise)
-const float  SENS_HZ[3]   = {1200.0f, 1500.0f, 1700.0f}; // a spike's sound must be at least this high-pitched
-constexpr int      SPIKE_MAX_BLOCKS = 3;     // loud for at most 0.3 s, then quiet again
-constexpr int      SPIKES_NEEDED    = 3;     // this many spikes ...
-constexpr uint32_t SPIKE_WINDOW_MS  = 5000;  // ... within this long = barking
+constexpr float    MIN_TRIGGER_DB = -58.0f; // never trigger below this level
+const float  SENS_DB[3]   = {8.0f, 11.0f, 14.0f};    // dB above the noise floor (HIGH, MED, LOW), as on the Pi
+constexpr int      SPIKES_NEEDED    = 4;     // this many spikes ...
+constexpr uint32_t SPIKE_WINDOW_MS  = 10000; // ... within this long = barking
 const char*  SENS_NAME[3] = {"HIGH", "MED", "LOW"};
 
 // ---------- screen / history ----------
@@ -156,9 +150,9 @@ static uint32_t clipNo = 0;
 static char     clipId[20] = "";
 static int      blkInSeg = 0;
 static uint16_t part = 0;
-static int      runBlocks = 0, runHigh = 0;     // current loud stretch: blocks, high-pitched blocks
-static uint32_t spikeMs[SPIKES_NEEDED] = {0};   // times of the latest bark spikes
-static int      spikeHead = 0;
+static uint32_t spikeMs[SPIKES_NEEDED] = {0};   // times of the latest spikes, newest first (0 = none)
+static uint32_t partSecs = 0;                   // bit n = second n of this 10 s part has a spike
+volatile uint32_t clipLead = 0;                 // seconds from the first of the 4 spikes to the recording's start
 static uint32_t clipLoudBlocks = 0;
 static uint8_t  partLoudCnt = 0;
 static float    clipPeak = -100;
@@ -182,6 +176,7 @@ void startClip(uint32_t now) {
   recStartMs = now;
   clipLoudBlocks = 0;
   partLoudCnt = 0;
+  partSecs = 0;
   clipPeak = -100;
   recording = true;
 }
@@ -202,63 +197,76 @@ void emitBlock(const int16_t* s, bool last) {
   xQueueSend(dataQ, &b, portMAX_DELAY);
 }
 
+// Counts sharp jumps in loudness, the same way as SpikeDetector on the Pi (barkpi.py) and Android.
+// Fed one 50 ms step at a time; true = a spike just started.
+struct SpikeDetector {
+  float floor = -60, peak = -120, valley = -120, recent = -120;
+  bool inSpike = false;
+  int since = 1000;
+
+  bool feed(float db, float rise) {
+    if (since < 1000) since++;
+    // noise floor: falls fast, rises slowly (0.25 dB/s), so barking doesn't lift it
+    if (db < floor) floor += (db - floor) * 0.3f; else floor = min(floor + 0.0125f, -25.0f);
+    recent -= 0.15f;                                   // memory of recent spikes fades 3 dB a second
+    if (inSpike) {
+      peak = max(peak, db);
+      recent = max(recent, db);
+      if (db < peak - 8.0f) { inSpike = false; valley = db; }
+      return false;
+    }
+    valley = min(valley, db);
+    // 8 dB up from the last dip, not an echo (12 dB quieter than recent spikes), at most one per 250 ms
+    if (db > max(floor + rise, MIN_TRIGGER_DB) && db > valley + 8.0f && db > recent - 12.0f && since >= 5) {
+      inSpike = true; peak = db; recent = max(recent, db); since = 0;
+      return true;
+    }
+    return false;
+  }
+};
+static SpikeDetector det;
+
+// Level of the sample-to-sample change, in dB: a simple treble filter that drops hum, wind and traffic rumble.
+float trebleDb(const int16_t* s, size_t n) {
+  float e = 0;
+  for (size_t i = 1; i < n; i++) { float d = (float)s[i] - s[i - 1]; e += d * d; }
+  return 10.0f * log10f(e / (n - 1) / 1073741824.0f + 1e-12f);
+}
+
 void processBlock(const int16_t* s) {
-  // level in dB (full scale), DC removed
-  int32_t sum = 0;
-  for (size_t i = 0; i < BLOCK_SAMPLES; i++) sum += s[i];
-  float mean = (float)sum / BLOCK_SAMPLES;
-  double acc = 0;
-  for (size_t i = 0; i < BLOCK_SAMPLES; i++) { float d = s[i] - mean; acc += d * d; }
-  float rms = sqrtf((float)(acc / BLOCK_SAMPLES));
-  // Pitch: how fast the sound wiggles. Energy of the sample-to-sample change vs the sound's energy
-  // gives a typical frequency (a pure tone of f Hz gives 2 * (1 - cos(2*pi*f/8000))).
-  double dacc = 0;
-  for (size_t i = 1; i < BLOCK_SAMPLES; i++) { float d = (float)s[i] - s[i - 1]; dacc += d * d; }
-  float ratio = acc > 0 ? (float)(dacc / acc) : 0;
-  float db = 20.0f * log10f(rms / 32768.0f + 1e-6f);
+  const float rise = SENS_DB[sensIdx];
+  const float db = trebleDb(s, BLOCK_SAMPLES);
+  bool spike = det.feed(trebleDb(s, BLOCK_SAMPLES / 2), rise);
+  if (det.feed(trebleDb(s + BLOCK_SAMPLES / 2, BLOCK_SAMPLES / 2), rise)) spike = true;
   levelDb = db;
   blocksHeard++;
-
-  // noise floor: falls fast, rises slowly (0.2 dB/s)
-  float f = floorDb;
-  if (db < f) f += (db - f) * 0.3f; else f += 0.02f;
-  if (f > -25.0f) f = -25.0f;
-  floorDb = f;
-  float trig = f + SENS_DB[sensIdx];
-  if (trig < MIN_TRIGGER_DB) trig = MIN_TRIGGER_DB;
+  floorDb = det.floor;
+  const float trig = max(det.floor + rise, MIN_TRIGGER_DB);
   trigDb = trig;
   bool loud = db > trig;
   loudNow = loud;
-  const float w = 2.0f * 3.14159265f * SENS_HZ[sensIdx] / SAMPLE_RATE;
-  bool high = ratio >= 2.0f * (1.0f - cosf(w));
 
   uint32_t now = millis();
-  int spikeBlocks = 0;   // > 0 when a bark spike just ended
-  if (loud) {
-    runBlocks++;
-    if (high) runHigh++;
-  } else {
-    if (runBlocks >= 1 && runBlocks <= SPIKE_MAX_BLOCKS && runHigh * 2 >= runBlocks) spikeBlocks = runBlocks;
-    runBlocks = 0; runHigh = 0;
-  }
-  if (spikeBlocks) {
+  if (spike) {
     barks++;
-    spikeMs[spikeHead] = now;
-    spikeHead = (spikeHead + 1) % SPIKES_NEEDED;
-    uint32_t oldest = spikeMs[spikeHead];         // the spike SPIKES_NEEDED - 1 spikes ago
-    if (oldest && now - oldest <= SPIKE_WINDOW_MS) {
-      if (!barkActive) { barkActive = true; runStartMs = oldest; }
-      lastLoudMs = now;
-    } else if (barkActive) {
-      lastLoudMs = now;                            // one more bark keeps barking going
-    }
+    for (int i = SPIKES_NEEDED - 1; i > 0; i--) spikeMs[i] = spikeMs[i - 1];
+    spikeMs[0] = now ? now : 1;
   }
-  if (barkActive && now - lastLoudMs > GAP_MS) barkActive = false;
+  const uint32_t first = spikeMs[SPIKES_NEEDED - 1];
+  bool active = first && now - first <= SPIKE_WINDOW_MS;
+  if (active && !barkActive) runStartMs = first;
+  barkActive = active;
+  // Once recording, 2 spikes in 10 s keep it going, so slower barking isn't cut off.
+  if (spike && (active || (recording && spikeMs[1] && now - spikeMs[1] <= SPIKE_WINDOW_MS))) lastLoudMs = now;
 
-  if (!recording && barkActive && now - runStartMs >= TRIGGER_MS) startClip(now);
+  if (!recording && active) {
+    clipLead = (now - first + 500) / 1000;
+    startClip(now);
+  }
 
   if (recording) {
-    if (spikeBlocks && barkActive) { clipLoudBlocks += spikeBlocks; partLoudCnt = (uint8_t)min(255, partLoudCnt + spikeBlocks); }
+    // barking time = the seconds with a spike in them (counted in 100 ms blocks, 10 per second)
+    if (spike && !(partSecs & (1u << (blkInSeg / 10)))) { partSecs |= 1u << (blkInSeg / 10); clipLoudBlocks += 10; partLoudCnt += 10; }
     if (db > clipPeak) clipPeak = db;
     bool clipEnd = false;
     if (blkInSeg == SEG_BLOCKS - 1) {   // last block of a 10 s file
@@ -266,13 +274,13 @@ void processBlock(const int16_t* s) {
       clipEnd = quiet || (part + 1 >= MAX_PARTS);
     }
     emitBlock(s, clipEnd);
-    if (++blkInSeg >= SEG_BLOCKS) { blkInSeg = 0; part++; partLoudCnt = 0; }
+    if (++blkInSeg >= SEG_BLOCKS) { blkInSeg = 0; part++; partLoudCnt = 0; partSecs = 0; }
     curPart = part;
     if (clipEnd) {
       recording = false;
       clipsDone++;
       // hit 5 min while barking is still going: start the next one now
-      if (now - lastLoudMs < STOP_QUIET_MS) startClip(now);
+      if (now - lastLoudMs < STOP_QUIET_MS) { clipLead = 0; startClip(now); }
     }
   }
 
@@ -715,7 +723,7 @@ void beginSegment(const Block* b) {
   segNext = 0;
   strcpy(segClipId, b->clipId);
   char q[96];
-  snprintf(q, sizeof(q), "clip=%s&part=%u", segClipId, (unsigned)segPart);
+  snprintf(q, sizeof(q), "clip=%s&part=%u&lead=%u", segClipId, (unsigned)segPart, (unsigned)clipLead);
   // Not linked yet: the website would refuse it, so don't send (audio is dropped).
   segGood = linked && openPost("/api/stick/clip", q, "audio/wav", 44 + SEG_BYTES);
   segOpen = true;
