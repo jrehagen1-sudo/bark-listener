@@ -45,7 +45,7 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
 
   Local page
     On the same Wi-Fi, open http://<hostname>.local (or the Pi's IP): live level,
-    history graph, counters, sensitivity, "Check for update", "Change Wi-Fi".
+    history graph, counters, sensitivity, "Check for update", "Change Wi-Fi", "Reboot".
 
   Listen live and mic boost
     "Listen live" on the local page plays what the mic hears on the phone (about 2 s behind,
@@ -846,6 +846,7 @@ STATUS_PAGE = """<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='vi
 <h3>Sensitivity</h3><div class='row' id='sens'></div>
 <button id='upd'>Check for update</button><div class='dim' id='updmsg'></div>
 <button id='wifi' style='background:#a62'>Change Wi-Fi</button>
+<button id='reboot' style='background:#a33'>Reboot</button><div class='dim' id='rebootmsg'></div>
 </details>
 <script>
 const $=id=>document.getElementById(id);let scale=0,last=null;
@@ -910,6 +911,10 @@ $('rec').onclick=async()=>{await fetch('/test',{method:'POST'});};
 $('learn').onclick=async()=>{await fetch('/learn',{method:'POST'});};
 $('forget').onclick=async()=>{if(confirm('Forget the learned dog?'))await fetch('/forget',{method:'POST'});};
 $('upd').onclick=async()=>{$('updmsg').textContent='Checking...';try{$('updmsg').textContent=await (await fetch('/update',{method:'POST'})).text();}catch(e){$('updmsg').textContent='Restarting...';}};
+$('reboot').onclick=async()=>{if(!confirm('Reboot the Pi? It stops listening for about 2 minutes, and a recording in progress may be lost.'))return;
+ const m=$('rebootmsg'),b=$('reboot');b.disabled=true;try{const r=await fetch('/reboot',{method:'POST'});if(!r.ok)throw 0;}catch(e){m.textContent='Could not reboot. Try again.';b.disabled=false;return;}
+ m.textContent='Rebooting... this page comes back by itself in about 2 minutes.';
+ setTimeout(()=>{const t=setInterval(async()=>{try{if((await fetch('/status')).ok){clearInterval(t);location.reload();}}catch(e){}},4000);},20000);};
 $('wifi').onclick=async()=>{if(!confirm('Start Wi-Fi setup? The Pi leaves this network and opens the hotspot %AP%.'))return;
  await fetch('/wifisetup',{method:'POST'});document.body.innerHTML='<h2>Wi-Fi setup started</h2><p>On your phone, join <b>%AP%</b>. A setup page opens (or go to %APIP%).</p>';};
 tick();setInterval(tick,1000);
@@ -1026,6 +1031,11 @@ def run_web(lis, cloud, wifi, checker):
                 return self.send(200, "ok", "text/plain")
             if path.path == "/update":
                 return self.send(200, try_update(lis), "text/plain")
+            if path.path == "/reboot":
+                log("Reboot asked for on the local page")
+                self.send(200, "ok", "text/plain")
+                threading.Timer(1.5, lambda: subprocess.run(["systemctl", "reboot"])).start()
+                return
             if path.path == "/wifisetup":
                 self.send(200, "ok", "text/plain")
                 threading.Thread(target=lambda: (time.sleep(2), wifi.start_setup()), daemon=True).start()

@@ -1032,6 +1032,7 @@ button.on{background:#0a5;border-color:#0a5}
 Screen off after<select id="tmo"><option value="0">Never</option><option value="1">30 sec</option><option value="2">1 min</option><option value="3">5 min</option><option value="4">15 min</option></select>
 <span id="saved"></span></div>
 <div class="set">Version <b id="ver">-</b> <button id="upd">Check for update</button> <span id="um"></span></div>
+<div class="set"><button id="rb">Reboot</button> <span id="rm"></span></div>
 </div><script>
 let loaded=false;
 ['sens','tmo'].forEach(id=>document.getElementById(id).onchange=async()=>{
@@ -1043,6 +1044,11 @@ document.querySelectorAll('.btns button').forEach(b=>b.onclick=()=>{sc=+b.datase
 document.querySelectorAll('.btns button').forEach(o=>o.classList.toggle('on',o===b));});
 document.getElementById('upd').onclick=async()=>{document.getElementById('um').textContent='Checking...';
 try{await fetch('/update',{method:'POST'});}catch(e){}};
+document.getElementById('rb').onclick=async()=>{const m=document.getElementById('rm'),b=document.getElementById('rb');
+if(!confirm('Reboot the stick? It stops listening for about half a minute, and a recording in progress may be cut short.'))return;
+b.disabled=true;try{const r=await fetch('/reboot',{method:'POST'});if(!r.ok)throw 0;}catch(e){m.textContent='Could not reboot. Try again in a minute.';b.disabled=false;return;}
+m.textContent='Rebooting... this page comes back by itself.';
+setTimeout(()=>{const t=setInterval(async()=>{try{if((await fetch('/status')).ok){clearInterval(t);location.reload();}}catch(e){}},3000);},8000);};
 const ST=[['#5e5e5e','Listening','#b3b3b3',''],['#ef9f27','Possible barking','#fac775','#ef9f27'],['#e24b4a','Recording','#f7c1c1','#e24b4a']];
 const K=f=>f&2?2:f&4?1:0;
 function draw(j){const W=g.width,H=g.height,h=[];
@@ -1118,12 +1124,22 @@ void handleUpdate() {
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
+volatile uint32_t rebootAt = 0;       // "Reboot" button on the page: restart at this time (0 = no)
+
+void handleReboot() {
+  if (otaNow) { server.send(409, "application/json", "{\"ok\":false}"); return; }   // not in the middle of an update
+  server.send(200, "application/json", "{\"ok\":true}");
+  rebootAt = millis() + 1000;         // let the answer reach the browser first
+  if (!rebootAt) rebootAt = 1;
+}
+
 void startNetServices() {
   MDNS.begin(HOSTNAME);
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
   server.on("/set", HTTP_POST, handleSet);
   server.on("/update", HTTP_POST, handleUpdate);
+  server.on("/reboot", HTTP_POST, handleReboot);
   server.begin();
   MDNS.addService("http", "tcp", 80);
   Serial.printf("Wi-Fi connected. Open http://%s.local or http://%s\n",
@@ -1343,6 +1359,7 @@ void loop() {
   if (ws != lastWifi) { Serial.printf("Wi-Fi: %s\n", wifiText()); lastWifi = ws; }
   if (ws == WL_CONNECTED && !netStarted) startNetServices();
   if (netStarted) server.handleClient();
+  if (rebootAt && !otaNow && (int32_t)(millis() - rebootAt) >= 0) ESP.restart();
 
   static uint32_t lastDraw = 0;
   if (screenOn && millis() - lastDraw >= 200) {
