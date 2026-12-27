@@ -142,7 +142,7 @@ volatile int      lastHttp = 0, sensIdx = 1, scaleIdx = 0;
 volatile uint16_t curPart = 0;
 
 int8_t   hist[3][GW];
-uint8_t  hflag[3][GW];          // 1 = loud, 2 = recording
+uint8_t  hflag[3][GW];          // 1 = loud, 2 = recording, 4 = barking pattern heard
 uint16_t hhead[3] = {0, 0, 0};  // next write = oldest
 float    accMax[3]  = {-100, -100, -100};
 uint8_t  accFlag[3] = {0, 0, 0};
@@ -279,7 +279,7 @@ void processBlock(const int16_t* s) {
   // history graph buckets (peak level per pixel)
   for (int k = 0; k < 3; k++) {
     if (db > accMax[k]) accMax[k] = db;
-    accFlag[k] |= (loud ? 1 : 0) | (recording ? 2 : 0);
+    accFlag[k] |= (loud ? 1 : 0) | (recording ? 2 : 0) | (barkActive ? 4 : 0);
     accCnt[k] += 2;
     if (accCnt[k] >= PER_PX2[k]) {
       float v = accMax[k];
@@ -890,24 +890,76 @@ void drawMain() {
   if (tx > 0 && tx < 240) d.drawFastVLine(tx, 52, 11, TFT_YELLOW);
 }
 
+// Graph look shared with the Pi's page: the scale follows the sound, and each stretch is labeled.
+// The Stick can't check whether a sound is a dog, so it never says more than "Possible barking".
+struct Stretch { const char* label; const char* brief; uint8_t r, g, b; };        // the color of the bars and the label's frame
+const Stretch STRETCH[3] = {
+  {"Listening",        "",      94,  94,  94},
+  {"Possible barking", "Bark?", 239, 159, 39},
+  {"Recording",        "REC",   226, 75,  74},
+};
+
+int stretchOf(uint8_t fl) { return (fl & 2) ? 2 : (fl & 4) ? 1 : 0; }
+
 void drawGraph() {
   int s = scaleIdx;
-  graph.fillSprite(TFT_BLACK);
-  const int grid[3] = {-30, -50, -70};
-  for (int i = 0; i < 3; i++) graph.drawFastHLine(0, dbToY(grid[i]), GW, 0x2104);
+  // scale: from a bit under the usual quiet level to just above the loudest point (or the trigger line)
+  uint16_t count[101] = {0};
+  int n = 0, top = -100;
   for (int i = 0; i < GW; i++) {
-    int idx = (hhead[s] + i) % GW;
+    int v = hist[s][i];
+    if (v <= -100) continue;
+    if (v > 0) v = 0;
+    count[v + 100]++; n++;
+    if (v > top) top = v;
+  }
+  int quiet = -70;
+  if (n) {
+    int seen = 0;
+    for (int i = 0; i <= 100; i++) { seen += count[i]; if (seen * 10 > n) { quiet = i - 100; break; } }
+  }
+  float trig = trigDb;
+  float lo = quiet - 10, hi = max(trig, (float)(n ? top : -40)) + 3;
+  if (hi - lo < 25) hi = lo + 25;
+  auto yOf = [&](float v) { v = v < lo ? lo : v > hi ? hi : v; return (int)((GH - 1) - (v - lo) / (hi - lo) * (GH - 4)); };
+
+  graph.fillSprite(TFT_BLACK);
+  const int head = hhead[s];
+  for (int i = 0; i < GW; i++) {
+    int idx = (head + i) % GW;
     int8_t v = hist[s][idx];
     if (v <= -100) continue;
-    int y = dbToY(v);
     uint8_t fl = hflag[s][idx];
-    uint16_t c = (fl & 2) ? TFT_RED : (fl & 1) ? TFT_ORANGE : TFT_GREEN;
-    graph.drawFastVLine(i, y, GH - y, c);
+    const Stretch& t = STRETCH[(fl & 1) && !stretchOf(fl) ? 1 : stretchOf(fl)];
+    int y = yOf(v);
+    graph.drawFastVLine(i, y, GH - y, graph.color565(t.r, t.g, t.b));
   }
-  int ty = dbToY(trigDb);
-  for (int x = 0; x < GW; x += 6) graph.drawFastHLine(x, ty, 3, TFT_YELLOW);
+  int ty = yOf(trig);
+  for (int x = 0; x < GW; x += 6) graph.drawFastHLine(x, ty, 3, graph.color565(68, 204, 255));
+
+  // labels along the base, where the stretch is wide enough
   graph.setTextSize(1);
-  graph.setTextColor(TFT_DARKGREY);
+  graph.setFont(&fonts::Font2);
+  graph.setTextDatum(middle_center);
+  for (int i = 0; i < GW;) {
+    int idx = (head + i) % GW;
+    if (hist[s][idx] <= -100) { i++; continue; }
+    int st = stretchOf(hflag[s][idx]), k = i;
+    while (k + 1 < GW && hist[s][(head + k + 1) % GW] > -100 && stretchOf(hflag[s][(head + k + 1) % GW]) == st) k++;
+    int w = k - i + 1;
+    const Stretch& t = STRETCH[st];
+    const char* label = graph.textWidth(t.label) + 4 <= w ? t.label : t.brief;
+    if (*label && graph.textWidth(label) + 4 <= w) {
+      graph.fillRect(i, GH - 20, w, 18, TFT_BLACK);
+      if (st) graph.drawRect(i, GH - 20, w, 18, graph.color565(t.r, t.g, t.b));
+      graph.setTextColor(TFT_WHITE);
+      graph.drawString(label, i + w / 2, GH - 11);
+    }
+    i = k + 1;
+  }
+  graph.setFont(&fonts::Font0);
+  graph.setTextDatum(top_left);
+  graph.setTextColor(TFT_LIGHTGREY);
   graph.setCursor(2, 2);
   graph.print(SCALE_NAME[s]);
   graph.pushSprite(GX, GY);
@@ -953,15 +1005,15 @@ bool netStarted = false;
 const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Bark Monitor</title>
 <style>
-body{background:#000;color:#fff;font-family:Arial,sans-serif;margin:0;padding:16px}
-.box{max-width:760px;margin:auto}
+body{background:#111;color:#eee;font-family:Arial,sans-serif;margin:0;padding:16px}
+.box{max-width:560px;margin:auto}
 h1{font-size:22px;margin:0 0 8px;display:flex;justify-content:space-between;align-items:center}
 #dot{width:14px;height:14px;border-radius:50%;background:#555;display:inline-block}
 #st{font-size:44px;font-weight:bold;margin:6px 0}
 #bar{height:12px;background:#222;position:relative;margin-bottom:10px}
 #lvl{height:100%;width:0;background:#0cf}
 #trg{position:absolute;top:-3px;width:2px;height:18px;background:#ff0}
-canvas{width:100%;height:220px;background:#000;border:1px solid #222;display:block}
+canvas{width:100%;height:110px;background:#000;border-radius:8px;display:block}
 .btns{margin:10px 0}
 button{background:#222;color:#fff;border:1px solid #444;padding:6px 12px;margin-right:6px;cursor:pointer}
 button.on{background:#0a5;border-color:#0a5}
@@ -973,7 +1025,7 @@ button.on{background:#0a5;border-color:#0a5}
 <h1>BARK MONITOR <span id="dot"></span></h1>
 <div id="st">...</div>
 <div id="bar"><div id="lvl"></div><div id="trg"></div></div>
-<canvas id="g" width="960" height="220"></canvas>
+<canvas id="g" width="480" height="110"></canvas>
 <div class="btns"><button data-s="0" class="on">1 MIN</button><button data-s="1">10 MIN</button><button data-s="2">1 HR</button></div>
 <div id="info"></div>
 <div class="set">Sensitivity<select id="sens"><option value="0">HIGH</option><option value="1">MED</option><option value="2">LOW</option></select>
@@ -991,7 +1043,21 @@ document.querySelectorAll('.btns button').forEach(b=>b.onclick=()=>{sc=+b.datase
 document.querySelectorAll('.btns button').forEach(o=>o.classList.toggle('on',o===b));});
 document.getElementById('upd').onclick=async()=>{document.getElementById('um').textContent='Checking...';
 try{await fetch('/update',{method:'POST'});}catch(e){}};
-const Y=d=>{d=Math.max(-90,Math.min(-10,d));return(-10-d)/80*(g.height-1)};
+const ST=[['#5e5e5e','Listening','#b3b3b3',''],['#ef9f27','Possible barking','#fac775','#ef9f27'],['#e24b4a','Recording','#f7c1c1','#e24b4a']];
+const K=f=>f&2?2:f&4?1:0;
+function draw(j){const W=g.width,H=g.height,h=[];
+for(let i=0;i+1<j.h.length;i+=2){const a=j.h[i],b=j.h[i+1];h.push([Math.max(a>>3,b>>3)-100,(a&7)|(b&7)]);}
+x.fillStyle='#000';x.fillRect(0,0,W,H);
+const vs=h.map(p=>p[0]).filter(v=>v>-100).sort((a,b)=>a-b),q=vs.length?vs[Math.floor(vs.length*.1)]:-70;
+let lo=q-10,hi=Math.max(j.trig,vs.length?vs[vs.length-1]:-40)+3;if(hi-lo<25)hi=lo+25;
+const y=v=>H-(Math.max(lo,Math.min(hi,v))-lo)/(hi-lo)*(H-4),bw=W/h.length;
+h.forEach((p,i)=>{if(p[0]<=-100)return;x.fillStyle=ST[K(p[1])||(p[1]&1)][0];const t=y(p[0]);x.fillRect(i*bw,t,bw-1,H-t);});
+x.strokeStyle='#4cf';x.lineWidth=1;x.setLineDash([4,4]);x.beginPath();x.moveTo(0,y(j.trig));x.lineTo(W,y(j.trig));x.stroke();x.setLineDash([]);
+x.font='12px sans-serif';x.textAlign='center';x.textBaseline='middle';
+for(let i=0;i<h.length;){if(h[i][0]<=-100){i++;continue;}let k=i;const s=K(h[i][1]);while(k+1<h.length&&K(h[k+1][1])==s)k++;
+const t=ST[s],w=(k-i+1)*bw,F=l=>l&&x.measureText(l).width+10<=w-2,l=F(t[1])?t[1]:['','Bark?','REC'][s];if(F(l)){const X=i*bw+1,B=H-26;x.fillStyle='rgba(0,0,0,.6)';x.fillRect(X,B,w-3,20);
+if(t[3]){x.strokeStyle=t[3];x.strokeRect(X+.5,B+.5,w-4,19);}x.fillStyle=t[2];x.fillText(l,X+(w-3)/2,B+10);}
+i=k+1;}}
 const P=d=>Math.max(0,Math.min(100,(d+90)/80*100));
 async function tick(){try{const r=await fetch('/status?s='+sc);const j=await r.json();
 const st=document.getElementById('st');
@@ -1003,12 +1069,7 @@ document.getElementById('lvl').style.width=P(j.lvl)+'%';
 document.getElementById('lvl').style.background=j.lvl>j.trig?'#f90':'#0cf';
 document.getElementById('trg').style.left=P(j.trig)+'%';
 document.getElementById('dot').style.background=j.fail_now?'#f90':'#0f0';
-x.fillStyle='#000';x.fillRect(0,0,g.width,g.height);
-x.fillStyle='#222';[-30,-50,-70].forEach(d=>x.fillRect(0,Y(d),g.width,1));
-const n=j.h.length,w=g.width/n;
-j.h.forEach((c,i)=>{const v=Math.floor(c/4)-100,f=c%4;if(v<=-100)return;
-x.fillStyle=f&2?'#f33':f&1?'#f90':'#0c0';const y=Y(v);x.fillRect(i*w,y,Math.ceil(w),g.height-y);});
-x.fillStyle='#ff0';const ty=Y(j.trig);for(let i=0;i<g.width;i+=18)x.fillRect(i,ty,9,2);
+draw(j);
 document.getElementById('ver').textContent='v'+j.fw+(j.fwl>j.fw?' (v'+j.fwl+' available)':'');
 if(j.um)document.getElementById('um').textContent=j.um;
 document.getElementById('info').textContent='Code '+j.code+(j.linked?' (linked)':' (NOT linked)')+' | Barks '+j.barks+' | Clips '+j.clips+' | Uploads '+j.up+' ok, '+j.fail+' failed | Signal '+j.rssi+' dBm | IP '+j.ip;
@@ -1035,7 +1096,7 @@ void handleStatus() {
     (int)FW_VERSION, fwLatest, (const char*)updMsg);
   for (int i = 0; i < GW && n < (int)sizeof(js) - 8; i++) {
     int idx = (hhead[s] + i) % GW;
-    int code = (hist[s][idx] + 100) * 4 + (hflag[s][idx] & 3);
+    int code = (hist[s][idx] + 100) * 8 + (hflag[s][idx] & 7);
     n += snprintf(js + n, sizeof(js) - n, i ? ",%d" : "%d", code);
   }
   snprintf(js + n, sizeof(js) - n, "]}");
