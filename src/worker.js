@@ -483,7 +483,21 @@ async function voiceCheck(env, key, bytes) {
 const STICK_FW_BASE = 'https://github.com/jrehagen1-sudo/bark-listener/releases/download/stick/';
 const STICK_RELEASE_API = 'https://api.github.com/repos/jrehagen1-sudo/bark-listener/releases/tags/stick';
 
+// The build also puts its firmware in fw/, which is deployed with the website, so an update doesn't
+// depend on GitHub's file server (it refused downloads for hours in Dec 2026). GitHub is the fallback.
+async function siteFirmware(env, name) {
+  try {
+    const r = await env.ASSETS.fetch(new Request('https://assets.local/fw/' + name));
+    return r.ok ? r : null;
+  } catch (e) { return null; }
+}
+
 async function stickFirmwareInfo(env) {
+  const own = await siteFirmware(env, 'BarkStick.json');
+  if (own) {
+    const j = await own.json().catch(() => null);
+    if (j && j.v > 0 && /^[0-9a-f]{64}$/.test(j.sha || '') && j.size > 0) return { v: +j.v, sha: j.sha, size: +j.size, own: true };
+  }
   let fw = {};
   try { fw = JSON.parse(await getMeta(env, 'stick_fw', '{}')); } catch (e) {}
   if (fw.at && fw.v && Date.now() - fw.at < 5 * 60000) return fw;
@@ -513,9 +527,9 @@ async function stickFirmwareInfo(env) {
 
 async function stickFirmwareFile(env) {
   const fw = await stickFirmwareInfo(env);
-  if (!fw.url) return new Response('No firmware', { status: 404 });
-  const r = await fetch(fw.url, { headers: { 'user-agent': 'barkmeter-worker' } });
-  if (!r.ok) return new Response('Firmware download failed', { status: 502 });
+  if (!fw.url && !fw.own) return new Response('No firmware', { status: 404 });
+  const r = fw.own ? await siteFirmware(env, 'BarkStick.bin') : await fetch(fw.url, { headers: { 'user-agent': 'barkmeter-worker' } });
+  if (!r || !r.ok) return new Response('Firmware download failed', { status: 502 });
   const bytes = new Uint8Array(await r.arrayBuffer());
   if (bytes.length !== fw.size) return new Response('Firmware size mismatch', { status: 502 });
   return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length) } });

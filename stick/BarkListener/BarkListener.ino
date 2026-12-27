@@ -601,12 +601,15 @@ bool updateDue() {
          (lastOtaTry == 0 || millis() - lastOtaTry > 3600000UL);   // retry at most once an hour
 }
 
+static char updFail[64] = "Update failed";   // why the last update failed, for the page
+
 // Downloads and installs the newest firmware, then restarts. Returns false (old version kept) on any problem.
 bool doUpdate() {
   lastOtaTry = millis();
   otaNow = true;
   Serial.printf("Update: %d -> %ld (%ld bytes)\n", (int)FW_VERSION, fwLatest, fwSize);
   bool ok = false;
+  snprintf(updFail, sizeof(updFail), "Update failed (could not start) - old version kept");
   WiFiClientSecure c;
   c.setCACert(UPDATE_ROOTS);          // real certificate check for code downloads
   HTTPClient http;
@@ -644,9 +647,13 @@ bool doUpdate() {
       char hex[65];
       for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", dig[i]);
       if (left == 0 && strcmp(hex, fwSha) == 0 && Update.end(true)) ok = true;
-      else { Serial.println("Update: download or checksum failed"); Update.abort(); }
+      else {
+        Serial.println("Update: download or checksum failed"); Update.abort();
+        snprintf(updFail, sizeof(updFail), "Update failed at %d%% (Wi-Fi %d dBm) - old version kept", (int)((len - left) * 100 / len), (int)WiFi.RSSI());
+      }
     } else {
       Serial.printf("Update: HTTP %d, size %ld\n", code, len);
+      snprintf(updFail, sizeof(updFail), "Update failed (code %d) - old version kept", code);
     }
     http.end();
   }
@@ -763,7 +770,7 @@ void uploadTask(void*) {
       if (lastHelloCode != 200) updMsg = "Could not reach the website";
       else if (!(fwLatest > FW_VERSION && fwSize > 0 && fwSha[0])) updMsg = "Already the newest version";
       else if (recording) updMsg = "Recording now - try again when it stops";
-      else { updMsg = "Updating... the Stick restarts in about a minute"; if (!doUpdate()) updMsg = "Update failed - old version kept"; }
+      else { updMsg = "Updating... the Stick restarts in about a minute"; if (!doUpdate()) updMsg = updFail; }
     }
     if (!segOpen && updateDue()) doUpdate();
     if (xQueueReceive(dataQ, &b, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
