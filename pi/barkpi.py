@@ -5,13 +5,12 @@ BarkPi  -  bark listener for a Raspberry Pi Zero W with a USB microphone
 A Python copy of the Bark Stick listener (stick/BarkListener/BarkListener.ino).
 It uses the same website API, so app.barkmeter.com treats it exactly like a Stick.
 
-  Recording rules (same as the Stick)
-    * a bark = a short, sharp, high-pitched spike: loud for 0.1-0.3 s above the
-      noise floor, then quiet again (a truck or a long rumble is not a bark)
-    * barking = 3 or more bark spikes within 5 s
-    * starts after 10 s of barking
+  Recording rules (v17: same start rule as the Android listener)
+    * a spike = a sharp jump in loudness, however long it rings on
+    * 4 spikes within 10 s start a recording, which includes those 10 s
     * while barking continues, each recording is max 5 minutes, then a new one starts
     * stops after 30 s of quiet (rounded up to the next 10 s file)
+    The spikes only decide what gets checked; YAMNet (below) decides what is barking.
   YAMNet check (Google's sound model, the same one the Android listener uses)
     Every 10 s part is kept in memory until YAMNet has checked it.
       Bark (Dog)                  YAMNet hears a dog bark -> uploaded.
@@ -70,20 +69,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 16
+VERSION = 17
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
 SEG_BLOCKS = 100                    # 10 s per file
 MAX_PARTS = 30                      # 30 x 10 s = 5 min
-TRIGGER_MS = 10000
-GAP_MS = 3000
 STOP_QUIET_MS = 30000
 MIN_TRIGGER_DB = -58.0
 SENS_DB = [8.0, 11.0, 14.0]       # dB above the noise floor (HIGH, MED, LOW)
-SPIKE_MAX_BLOCKS = 3
-SPIKES_NEEDED = 3
-SPIKE_WINDOW_MS = 5000
+SPIKES_NEEDED = 4                    # this many sharp sounds ...
+SPIKE_WINDOW_MS = 10000              # ... within this long start a recording (same rule as the Android listener)
+PRE_BLOCKS = 100                     # the 10 s before the start are kept, so a recording includes the first barks
 HELLO_EVERY = 300
 GAIN_MIN, GAIN_MAX = -10, 30         # mic boost range, dB
 LIVE_BLOCKS = 50                    # "Listen live": newest 5 s kept in memory
@@ -260,16 +257,58 @@ def wav_bytes(pcm, rate=SAMPLE_RATE):
     return h + pcm
 
 
-# ---------------- listener (same logic as the Stick) ----------------
+# ---------------- listener ----------------
+class SpikeDetector:
+    """Counts sharp jumps in loudness, however long the sound rings on (same method as SpikeDetector
+    in the Android listener's Engine.kt). Works on 50 ms steps; feed() takes one step's level in dB."""
+    DROP_DB = 8.0       # fall that ends a spike, and rise needed for the next
+    ECHO_DB = 12.0      # quieter than recent spikes by this much = an echo
+    FADE_DB = 0.15      # per step (3 dB a second)
+    REFRACTORY = 5      # at most one spike per 250 ms
+
+    def __init__(self):
+        self.floor = -60.0
+        self.peak = self.valley = self.recent = -120.0
+        self.in_spike = False
+        self.since = 1000
+
+    def shift(self, db):
+        """The mic boost changed by db: move every remembered level with it."""
+        self.floor += db; self.peak += db; self.valley += db; self.recent += db
+
+    def feed(self, db, rise):
+        self.since += 1
+        # the noise floor falls quickly and rises slowly, so barking doesn't lift it
+        f = self.floor
+        self.floor = f + (db - f) * 0.3 if db < f else min(f + 0.0125, -25.0)
+        self.recent -= self.FADE_DB
+        if self.in_spike:
+            self.peak = max(self.peak, db)
+            self.recent = max(self.recent, db)
+            if db < self.peak - self.DROP_DB:
+                self.in_spike = False
+                self.valley = db
+            return False
+        self.valley = min(self.valley, db)
+        if (db > max(self.floor + rise, MIN_TRIGGER_DB) and db > self.valley + self.DROP_DB
+                and db > self.recent - self.ECHO_DB and self.since >= self.REFRACTORY):
+            self.in_spike = True
+            self.peak = db
+            self.recent = max(self.recent, db)
+            self.since = 0
+            return True
+        return False
+
+
 class Listener:
     def __init__(self, cloud, led, sens):
         self.cloud, self.led, self.sens = cloud, led, sens
         self.floor = -60.0
-        self.run_blocks = 0
-        self.spikes = [0] * SPIKES_NEEDED
-        self.spike_head = 0
+        self.det = SpikeDetector()
+        self.spikes = collections.deque()              # times of the spikes in the last 10 s
+        self.pre = collections.deque(maxlen=PRE_BLOCKS)    # newest 10 s: (8 kHz bytes, 16 kHz block, spike?, dB)
         self.bark_active = False
-        self.run_start = self.last_loud = 0
+        self.last_loud = 0
         self.recording = False
         self.barks = 0
         self.clips = 0
@@ -317,7 +356,7 @@ class Listener:
         self.part = 0
         self.seg = bytearray()
         self.seg_blocks = 0
-        self.part_loud = 0
+        self.part_loud = 0                             # 10 x the seconds of this part with a spike in them
         self.clip_peak = -100.0
         self.part16 = []
         self.part_spikes = []
@@ -336,11 +375,10 @@ class Listener:
         self.part16 = []
         self.part_spikes = []
 
-    def add_block(self, raw, now, spike_blocks, db, x16):
-        if spike_blocks:
-            self.part_spikes.append(max(0, self.seg_blocks - spike_blocks))
-            if self.bark_active:
-                self.part_loud += spike_blocks
+    def add_block(self, raw, now, spike, db, x16):
+        if spike:
+            self.part_spikes.append(self.seg_blocks)
+            self.part_loud = 10 * len({k // 10 for k in self.part_spikes})
         self.part16.append(x16)
         self.clip_peak = max(self.clip_peak, db)
         self.seg += raw
@@ -358,7 +396,7 @@ class Listener:
         """x16: one 100 ms block of 16 kHz audio (numpy int16)."""
         g = self.gain
         if g != self.gain_used:
-            self.floor += g - self.gain_used    # the noise floor moves with the boost, so a change isn't heard as barking
+            self.det.shift(g - self.gain_used)  # the noise floor moves with the boost, so a change isn't heard as barking
             self.gain_used = g
         if g:
             x16 = np.clip(x16.astype(np.float32) * 10 ** (g / 20), -32768, 32767).astype("<i2")
@@ -372,47 +410,39 @@ class Listener:
         # it drops hum, wind and traffic rumble (tuned Dec 2026 on a real test clip, where low rumble
         # hid barks that stood 15+ dB above the noise in this measure).
         d = np.diff(x8.astype(np.float32))
-        db = 10.0 * math.log10(float(np.dot(d, d)) / len(d) / 1073741824.0 + 1e-12)
+        level = lambda e: 10.0 * math.log10(float(np.dot(e, e)) / len(e) / 1073741824.0 + 1e-12)
+        db = level(d)
+        rise = SENS_DB[self.sens]
+        half = len(d) // 2
+        spike = self.det.feed(level(d[:half]), rise)
+        spike = self.det.feed(level(d[half:]), rise) or spike
+        self.floor = self.det.floor
+        self.level, self.trig = db, max(self.floor + rise, MIN_TRIGGER_DB)
+        loud = db > self.trig
 
-        f = self.floor
-        f = f + (db - f) * 0.3 if db < f else f + 0.02
-        self.floor = min(f, -25.0)
-        trig = max(self.floor + SENS_DB[self.sens], MIN_TRIGGER_DB)
-        self.level, self.trig = db, trig
-        loud = db > trig
-
-        spike_blocks = 0
-        if loud:
-            self.run_blocks += 1
-        else:
-            if 1 <= self.run_blocks <= SPIKE_MAX_BLOCKS:
-                spike_blocks = self.run_blocks
-            self.run_blocks = 0
-        if spike_blocks:
+        if spike:
             self.barks += 1
-            self.spikes[self.spike_head] = now
-            self.spike_head = (self.spike_head + 1) % SPIKES_NEEDED
-            oldest = self.spikes[self.spike_head]
-            if oldest and now - oldest <= SPIKE_WINDOW_MS:
-                if not self.bark_active:
-                    self.bark_active = True
-                    self.run_start = oldest
-                self.last_loud = now
-            elif self.bark_active:
-                self.last_loud = now
-        if self.bark_active and now - self.last_loud > GAP_MS:
-            self.bark_active = False
+            self.spikes.append(now)
+        while self.spikes and now - self.spikes[0] > SPIKE_WINDOW_MS:
+            self.spikes.popleft()
+        self.bark_active = len(self.spikes) >= SPIKES_NEEDED
+        # Once recording, 2 in 10 s keep it going, so slower barking isn't cut off.
+        if spike and (self.bark_active or (self.recording and len(self.spikes) >= 2)):
+            self.last_loud = now
 
-        if not self.recording and self.bark_active and now - self.run_start >= TRIGGER_MS:
+        self.pre.append((raw, x16, spike, db))
+        if not self.recording and self.bark_active:
             self.start_clip(now)
-        if self.recording:
-            self.add_block(raw, now, spike_blocks, db, x16)
+            for b in list(self.pre):            # the 10 s that led here, this block included
+                self.add_block(b[0], now, b[2], b[3], b[1])
+        elif self.recording:
+            self.add_block(raw, now, spike, db, x16)
 
         if self.test is not None:
             if self.test_t0 is None:
                 self.test_t0 = now
             self.test += x16.astype("<i2").tobytes()
-            if spike_blocks:
+            if spike:
                 self.test_spikes.append(round((now - self.test_t0) / 1000, 1))
             if len(self.test) >= 300 * BLOCK_SAMPLES * 4 and getattr(self, "test_learn", False):
                 self.checker.learn(np.frombuffer(bytes(self.test), "<i2").copy())
@@ -559,7 +589,7 @@ class Checker(threading.Thread):
         c["bark"] += part.loud
         c["sent"] += 1
         c["peak"] = max(c["peak"], part.peak)
-        self.cloud.send("/api/stick/clip", f"clip={part.clip}&part={part.n}&kind={kind}",
+        self.cloud.send("/api/stick/clip", f"clip={part.clip}&part={part.n}&kind={kind}&pre=1",
                         wav_bytes(part.pcm), "audio/wav")
         if kind == "dog":
             self.dog += 1
@@ -1134,12 +1164,12 @@ def main():
     lis = Listener(cloud, led, sens)
     try:
         lis.set_gain(conf.get("gain", "0") or 0)
-        lis.floor += lis.gain
+        lis.det.shift(lis.gain)
         lis.gain_used = lis.gain
     except ValueError:
         pass
     ensure_files()
-    checker = Checker(cloud, float(conf.get("yam", "0.35") or 0.35))
+    checker = Checker(cloud, float(conf.get("yam", "0.20") or 0.20))
     checker.start()
     lis.checker = checker
 
