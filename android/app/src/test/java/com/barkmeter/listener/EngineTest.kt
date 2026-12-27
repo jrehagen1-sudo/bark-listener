@@ -91,11 +91,15 @@ class EngineTest {
 
     @Test
     fun scoreRejectsWhenOtherSoundLouder() {
-        val r = BarkScore.score(listOf("Bark" to 0.6, "Speech" to 0.7, "Dog" to 0.9))
+        val r = BarkScore.score(listOf("Bark" to 0.6, "Music" to 0.7, "Dog" to 0.9))
         assertEquals(0.0, r.bark, 0.0)
         assertTrue(r.rejected)
-        assertEquals("Speech", r.otherName)
+        assertEquals("Music", r.otherName)
         assertEquals("Dog", r.top)
+        // A voice label doesn't cancel a bark (but the frame is still muted).
+        val v = listOf("Bark" to 0.6, "Speech" to 0.7, "Dog" to 0.9)
+        assertEquals(0.6, BarkScore.score(v).bark, 0.0)
+        assertTrue(Voice.heard(v))
     }
 
     @Test
@@ -266,20 +270,36 @@ class BoostTest {
     }
 
     @Test
-    fun patternStaysMetUntilReset() {
-        val p = patternOf(0, 1000, 2000, 3000)
-        p.feed(listOf(60_000L), true, 60_500)
-        assertTrue(p.met)
-        p.reset()
+    fun spikesNeedNotEachBeRecognized() {
+        val p = BarkPattern()
+        for (t in longArrayOf(0, 1000, 2000)) p.feed(listOf(t), false, t + 500)
         assertFalse(p.met)
+        p.reset()                                  // the episode opens at the first recognized bark
+        p.feed(listOf(3000L), true, 3500)
+        assertTrue(p.met)
+        assertEquals(4, p.best)
     }
 
     @Test
-    fun spikeAtFrameEdgeCountsWithTheNextFrame() {
-        val p = BarkPattern()
-        p.feed(listOf(100L, 950L), false, 1000)   // only the second is within 200 ms of the edge
-        p.feed(emptyList(), true, 2000)
-        assertEquals(1, p.best)
+    fun spikesLongBeforeOrAfterTheBarkDoNotCount() {
+        val before = BarkPattern()
+        for (t in longArrayOf(0, 1000, 2000, 3000)) before.feed(listOf(t), false, t + 500)
+        before.feed(emptyList(), true, 14_000)
+        assertFalse(before.met)
+        val after = BarkPattern()
+        after.feed(emptyList(), true, 1000)
+        for (t in longArrayOf(20_000, 21_000, 22_000, 23_000)) after.feed(listOf(t), false, t + 500)
+        assertFalse(after.met)
+    }
+
+    @Test
+    fun resetStartsANewEpisode() {
+        val p = patternOf(0, 1000, 2000, 3000)
+        assertTrue(p.met)
+        p.reset()
+        assertFalse(p.met)
+        p.feed(listOf(60_000L), true, 60_500)
+        assertFalse(p.met)
     }
 
     /** Low hum with [n] short high-pitched bursts, 0.12 s each, one every [everySec]. */

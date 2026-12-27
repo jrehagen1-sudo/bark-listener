@@ -190,35 +190,39 @@ class SpikeDetector(rate: Int) {
 }
 
 /**
- * The bark pattern rule: an episode is trusted only once it has [need] barks inside [windowMs].
- * A bark = a spike in a frame the sound model called barking. A spike in the last [edgeMs] of a frame
- * also counts when the next frame is barking (the bark itself is then mostly in that next frame).
+ * The bark pattern rule: an episode is trusted once [need] spikes fall inside [windowMs] and the sound
+ * model hears a bark in the same stretch. The spikes themselves needn't each be recognized as a bark:
+ * a quiet bark, or one the model takes for a voice, still counts toward the four.
  */
-class BarkPattern(private val need: Int = 4, private val windowMs: Long = 10_000, private val edgeMs: Long = 200) {
+class BarkPattern(private val need: Int = 4, private val windowMs: Long = 10_000) {
     private val times = ArrayDeque<Long>()
-    private var edge: List<Long> = emptyList()
+    private var barkAt = Long.MIN_VALUE
     var met = false
         private set
-    /** Most barks heard in any one window of this episode. */
+    /** Most spikes heard in any one window of this episode. */
     var best = 0
         private set
 
-    /** New episode. A spike just before it (at the edge of the previous frame) is kept. */
+    /** New episode. The spikes of the last [windowMs] still count: they led up to it. */
     fun reset() {
-        times.clear(); met = false; best = 0
+        met = false; best = 0
     }
 
     /** spikes = start times (epoch ms) in the frame that ends at [frameEnd]. */
     fun feed(spikes: List<Long>, isBark: Boolean, frameEnd: Long) {
-        if (isBark) {
-            for (t in edge + spikes) {
-                times.addLast(t)
-                while (t - times.first() > windowMs) times.removeFirst()
-                best = max(best, times.size)
-                if (times.size >= need) met = true
-            }
-            edge = emptyList()
-        } else edge = spikes.filter { frameEnd - it <= edgeMs }
+        if (isBark) barkAt = frameEnd
+        val barkNear = barkAt != Long.MIN_VALUE && frameEnd - barkAt <= windowMs
+        fun check() {
+            best = max(best, times.size)
+            if (times.size >= need && barkNear) met = true
+        }
+        if (times.isNotEmpty() && frameEnd - times.last() > windowMs) times.clear()
+        check()
+        for (t in spikes) {
+            times.addLast(t)
+            while (t - times.first() > windowMs) times.removeFirst()
+            check()
+        }
     }
 }
 
@@ -334,6 +338,8 @@ object Voice {
         "Chant", "Laughter", "Giggle", "Chuckle, chortle", "Crying, sobbing"
     )
 
+    fun isVoice(name: String) = name in VOICE_LABELS
+
     /** Highest voice score in the frame and its label. */
     fun score(categories: List<Pair<String, Double>>): Pair<Double, String> {
         var best = 0.0
@@ -423,7 +429,9 @@ object Boost {
 
 /**
  * Bark score for one frame. A frame counts only when a bark label is the strongest sound in it:
- * if talking, music, a vehicle, a siren or anything else scores higher, the frame is not a bark.
+ * if music, a vehicle, a siren or anything else scores higher, the frame is not a bark. Voice labels don't
+ * count against it: the model hears "Speech" in about half of real dog recordings with nobody talking.
+ * (Whether a frame is muted is decided separately, by [Voice].)
  */
 object BarkScore {
     // Only these count as barking. Generic labels like "Dog" or "Growling" also fire on voices, TV and engines.
@@ -452,7 +460,7 @@ object BarkScore {
             }
             val w = BARK_LABELS[name]
             if (w != null) bark = max(bark, s * w)
-            else if (name !in DOG_FAMILY && s > other) {
+            else if (name !in DOG_FAMILY && !Voice.isVoice(name) && s > other) {
                 other = s; otherName = name
             }
         }

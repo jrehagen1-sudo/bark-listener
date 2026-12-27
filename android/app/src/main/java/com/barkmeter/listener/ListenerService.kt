@@ -44,10 +44,9 @@ class ListenerService : Service() {
 
         private const val RATE = 16000
         private const val FRAME = 16384               // samples per detection frame (1.024 s), same as the web Listener
-        private const val MIN_BARK_FRAMES = 3         // seconds of barking needed before an episode is logged
+        private const val MIN_BARK_FRAMES = 1         // the sound model must hear a bark at least once; the spikes do the rest
         private const val START_BARK_SEC = 0          // recording opens at the first bark (Dec 2026: sparse barking never reached 10 s)
-        private const val KEEP_BARK_SEC = 10          // an episode's audio is kept if it is sustained or has this much barking
-        private const val PATTERN_BARKS = 4           // an episode needs this many separate barks...
+        private const val PATTERN_BARKS = 4           // an episode needs this many sharp spikes...
         private const val PATTERN_SEC = 10            // ...within this many seconds, or it is dropped (clangs, bangs)
         private const val STOP_QUIET_SEC = 30         // seconds of quiet that stop a recording
         private const val KEEP_MINUTES = 5            // keep the first and the last 5 minutes of barking
@@ -243,7 +242,7 @@ class ListenerService : Service() {
             prefs.settings?.let { newSettings.compareAndSet(null, it) }
             applyNewSettings()
             cfg.frameSec = FRAME.toDouble() / RATE
-            cfg.minBarks = max(MIN_BARK_FRAMES, cfg.minBarks)
+            cfg.minBarks = MIN_BARK_FRAMES
             engine = BarkEngine(cfg, { t -> onEpisodeStart(t) }, { ep -> onEpisodeEnd(ep) })
             gate.reset()
             mute.reset()
@@ -319,12 +318,14 @@ class ListenerService : Service() {
                 eng.feed(t, s.bark, db)
                 val hadPattern = pattern.met
                 pattern.feed(spikeTimes, isBark, t + FRAME * 1000L / RATE)
-                if (pattern.met && !hadPattern) Live.log("Bark pattern confirmed ($PATTERN_BARKS barks within $PATTERN_SEC s)")
+                if (pattern.met && !hadPattern) Live.log("Barking confirmed ($PATTERN_BARKS spikes within $PATTERN_SEC s)")
                 recordStep(t, isBark, (cfg.frameSec * 1000).toLong())
                 val recording = gate.recording
                 mute.push(pcm, FRAME, voice, recording, isBark, t, toRecorder)
-                if (voice && recording && !voiceLogged) Live.log("Voice heard ($voiceName): muted in the recording")
-                voiceLogged = voice && recording
+                if (voice && recording && !voiceLogged) {      // once per recording
+                    voiceLogged = true
+                    Live.log("Possible voice ($voiceName): those seconds are silenced, recording goes on")
+                }
 
                 Live.score = s.bark
                 Live.barkRaw = s.raw
@@ -381,7 +382,6 @@ class ListenerService : Service() {
         s.optDouble("threshold").takeIf { !it.isNaN() && it > 0 }?.let { cfg.threshold = it }
         s.optDouble("gapSeconds").takeIf { !it.isNaN() && it > 0 }?.let { cfg.gapSeconds = it }
         s.optDouble("sustainedMinutes").takeIf { !it.isNaN() && it > 0 }?.let { cfg.sustainedMinutes = it }
-        cfg.minBarks = max(MIN_BARK_FRAMES, s.optInt("minBarks", 0))
     }
 
     /* ================================================================ recording */
@@ -407,6 +407,7 @@ class ListenerService : Service() {
 
     private fun onEpisodeStart(t: Long) {
         loggedStart = false
+        voiceLogged = false
         pattern.reset()
         val iso = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(t))
         episodeId = "E" + iso + "-" + (1..4).map { "0123456789abcdefghijklmnopqrstuvwxyz".random() }.joinToString("")
@@ -418,7 +419,7 @@ class ListenerService : Service() {
                 try { encoder.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) { job() }
             }
         )
-        Live.log("Possible barking: waiting for $PATTERN_BARKS barks within $PATTERN_SEC s")
+        Live.log("Possible barking: waiting for $PATTERN_BARKS spikes within $PATTERN_SEC s")
     }
 
     private fun onEpisodeEnd(ep: Episode) {
@@ -453,11 +454,10 @@ class ListenerService : Service() {
             .put("sessionId", prefs.sessionId ?: "")
         outbox.add(JSONObject().put("type", "episode").put("data", row))
 
-        // Audio is kept only for sustained episodes or ones with 10+ s of barking; brief bursts are dropped here.
-        val keepAudio = ep.sustained || ep.barkSeconds >= KEEP_BARK_SEC
+        // Every confirmed episode sends its audio; the website prunes short ones under its own rules.
         // First and last 5 minutes of barking. The last file is written on the encoder thread.
         val queueClips = { all: List<AacWriter> ->
-            val files = if (keepAudio) all else { all.forEach { it.file.delete() }; emptyList() }
+            val files = all
             val hms = SimpleDateFormat("HHmmss", Locale.US)
             files.forEachIndexed { i, w ->
                 val name = id + "_" + String.format(Locale.US, "%02d", i + 1) + "_" + hms.format(Date(w.startedAt)) + ".m4a"
@@ -466,7 +466,7 @@ class ListenerService : Service() {
                     outbox.add(JSONObject().put("type", "clip").put("episodeId", id).put("name", name).put("file", f.path).put("mime", "audio/mp4"))
                 }
             }
-            Live.log(if (files.isEmpty()) "No recording kept (short burst, under $KEEP_BARK_SEC s of barking)" else "${files.size} clip(s) queued")
+            Live.log(if (files.isEmpty()) "No recording was saved for this episode" else "${files.size} clip(s) queued")
             Live.queue = outbox.count()
             upload()
         }
