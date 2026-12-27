@@ -23,4 +23,9 @@ stick
 
 mail
 
-pi
+pi/*
+!pi/barkpi.py
+!pi/yamnet_np.py
+!pi/yamnet_pi.npz
+!pi/barkpi.service
+!pi/install.sh

@@ -102,6 +102,8 @@ export default {
         return asset(env, url, '/cf/dashboard');
       }
       if (p === '/report.js') return reportScript(env, url);
+      // Program files for the Pi listener's updater and installer (nothing private: the repo is public).
+      if (/^\/pi\/(barkpi\.py|yamnet_np\.py|yamnet_pi\.npz|barkpi\.service|install\.sh)$/.test(p)) return asset(env, url, p);
       if (p === '/android.apk') return Response.redirect(ANDROID_APK_URL, 302);
       if (p === '/listener') {
         await ensureSchema(env);

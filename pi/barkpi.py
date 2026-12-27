@@ -54,8 +54,8 @@ It uses the same website API, so app.barkmeter.com treats it exactly like a Stic
     recordings and Listen live.
 
   Updates
-    Once an hour (when not recording) it downloads pi/barkpi.py from the
-    bark-listener GitHub repo. If that copy has a higher VERSION and is valid
+    Once an hour (when not recording) it downloads barkpi.py from
+    app.barkmeter.com/pi (or, if that fails, the bark-listener GitHub repo). If that copy has a higher VERSION and is valid
     Python, it replaces this file and restarts (the barkpi service brings it back).
 
   Run:  sudo python3 barkpi.py          (root is needed for the LED only)
@@ -69,7 +69,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
 UPLOAD_HOST = "app.barkmeter.com"
-VERSION = 17
+VERSION = 18
 
 SAMPLE_RATE = 8000
 BLOCK_SAMPLES = 800                 # 100 ms
@@ -95,7 +95,8 @@ YAM_WIN = 15600                     # YAMNet window: 0.975 s at 16 kHz
 YAM_MAX_CHECKS = 6                  # YAMNet windows per 10 s part at most (about 1.2 s each with OpenBLAS)
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 EXTRA_FILES = ["yamnet_np.py", "yamnet_pi.npz", "barkpi.service", "install.sh"]
-UPDATE_URL = "https://raw.githubusercontent.com/jrehagen1-sudo/bark-listener/main/pi/barkpi.py"
+# where updates come from, tried in this order (GitHub's file server failed for hours in Dec 2026)
+UPDATE_BASES = ["https://app.barkmeter.com/pi", "https://raw.githubusercontent.com/jrehagen1-sudo/bark-listener/main/pi"]
 UPDATE_EVERY = 3600                 # look for a newer barkpi.py once an hour
 
 STATE_DIR = "/var/lib/barkpi"
@@ -1093,19 +1094,32 @@ def save_conf(key, value):
         pass
 
 
+def fetch(base, name, timeout=120):
+    req = urllib.request.Request(f"{base}/{name}", headers={"User-Agent": f"BarkPi/{VERSION}", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        blob = r.read(20000000)
+    # The website answers an unknown address with a web page; never take one for a program file.
+    if not blob or blob[:200].lstrip().lower().startswith((b"<!doctype", b"<html")):
+        raise ValueError(f"{name}: not the right file")
+    return blob
+
+
+def put_file(name, blob):
+    fp = os.path.join(APP_DIR, name)
+    with open(fp + ".new", "wb") as f:
+        f.write(blob)
+    os.replace(fp + ".new", fp)
+
+
 def ensure_files():
     """Download companion files that are missing (an update from an older version brings only barkpi.py)."""
-    base = UPDATE_URL.rsplit("/", 1)[0]
     for name in EXTRA_FILES:
-        fp = os.path.join(APP_DIR, name)
-        if os.path.exists(fp):
+        if os.path.exists(os.path.join(APP_DIR, name)):
             continue
-        for attempt in range(5):
+        for attempt in range(6):
+            base = UPDATE_BASES[attempt % len(UPDATE_BASES)]
             try:
-                with urllib.request.urlopen(base + "/" + name, timeout=120) as r:
-                    blob = r.read(20000000)
-                open(fp + ".new", "wb").write(blob)
-                os.replace(fp + ".new", fp)
+                put_file(name, fetch(base, name))
                 log("Downloaded " + name)
                 break
             except Exception as e:
@@ -1114,40 +1128,35 @@ def ensure_files():
 
 
 def try_update(lis):
-    """Replace this file with a newer one from GitHub, then exit so systemd restarts it."""
+    """Replace this file with a newer one from the website (or GitHub), then exit so systemd restarts it."""
     if lis.recording or lis.bark_active:
         return "Busy recording; try again later"
-    try:
-        req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": f"BarkPi/{VERSION}", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            new = r.read(500000)
-        text = new.decode("utf-8")
-        ver = 0
-        for line in text.splitlines():
-            if line.startswith("VERSION = "):
-                ver = int(line.split("=", 1)[1].strip())
-                break
-        if ver <= VERSION:
-            return f"Up to date (version {VERSION})"
-        compile(text, "barkpi.py", "exec")          # refuse a broken file
-        base = UPDATE_URL.rsplit("/", 1)[0]
-        for name in EXTRA_FILES:                    # companion files first, so the new version finds them
-            with urllib.request.urlopen(urllib.request.Request(base + "/" + name, headers={"Cache-Control": "no-cache"}), timeout=120) as r:
-                blob = r.read(20000000)
-            tmpf = os.path.join(APP_DIR, name + ".new")
-            open(tmpf, "wb").write(blob)
-            os.replace(tmpf, os.path.join(APP_DIR, name))
-        me = os.path.realpath(__file__)
-        tmp = me + ".new"
-        with open(tmp, "w") as f:
-            f.write(text)
-        os.replace(tmp, me)
-        log(f"Updated to version {ver}; restarting")
-        threading.Timer(2.0, lambda: os._exit(0)).start()
-        return f"Installing version {ver}; restarting in a few seconds"
-    except Exception as e:
-        log(f"Update check failed: {e}")
-        return "Could not check: " + str(e)[:80]
+    problems = []
+    for base in UPDATE_BASES:
+        where = base.split("/")[2]
+        try:
+            text = fetch(base, "barkpi.py", 60).decode("utf-8")
+            ver = 0
+            for line in text.splitlines():
+                if line.startswith("VERSION = "):
+                    ver = int(line.split("=", 1)[1].strip())
+                    break
+            if not ver:
+                raise ValueError("no version found")
+            if ver <= VERSION:
+                return f"Up to date (version {VERSION})"
+            compile(text, "barkpi.py", "exec")          # refuse a broken file
+            files = {name: fetch(base, name) for name in EXTRA_FILES}     # everything first, then install
+            for name, blob in files.items():
+                put_file(name, blob)
+            put_file("barkpi.py", text.encode("utf-8"))
+            log(f"Updated to version {ver} from {where}; restarting")
+            threading.Timer(2.0, lambda: os._exit(0)).start()
+            return f"Installing version {ver}; restarting in a few seconds"
+        except Exception as e:
+            log(f"Update check at {where} failed: {e}")
+            problems.append(f"{where}: {str(e)[:60]}")
+    return "Could not check: " + "; ".join(problems)
 
 
 def main():
